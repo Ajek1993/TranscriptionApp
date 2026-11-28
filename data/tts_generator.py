@@ -12,15 +12,15 @@ List[Tuple[int, int, str, float]] - (start_ms, end_ms, file_path, duration_sec)
 """
 
 import asyncio
+import random
 import subprocess
-import time
 from pathlib import Path
-from typing import Tuple, List, NamedTuple
+from typing import Awaitable, Callable, List, NamedTuple, Optional, Tuple
 from tqdm import tqdm
 
 from .device_manager import detect_device, clear_cuda_cache
-from .audio_processor import get_audio_duration
-from .utils import strip_speaker_markers
+from .audio_processor import get_audio_duration_fast
+from .utils import strip_speaker_markers, run_cmd
 
 # Na początku pliku, po importach:
 TTS_SLOT_FILL_RATIO = 0.99  # Wypełnienie 99% czasu segmentu
@@ -35,6 +35,11 @@ MIN_RECOVERY_GAP_MS = 500  # Minimalna cisza wymagana dla recovery (powrotu do o
 PREDICTION_THRESHOLD_MS = 1000  # Próg overflow dla włączenia predykcji (ms) - zwiększone z 200ms
 MAX_EARLY_START_MS = 4000  # Maksymalne wcześniejsze rozpoczęcie segmentu (ms) - zwiększone z 2000ms
 RECOVERY_MODE = "aggressive"  # Tryb recovery: "aggressive" | "conservative" | "off"
+
+# Generation concurrency: Edge TTS is a network call, so several segments can
+# be in flight at once. Coqui runs one model on the GPU and stays sequential.
+EDGE_TTS_CONCURRENCY = 4
+TTS_MAX_RETRIES = 3
 
 # XTTS Optimization Configuration
 XTTS_GPT_COND_LEN = 6        # Zmniejszone z 12s (szybsze conditioning)
@@ -157,8 +162,8 @@ async def generate_tts_for_segment(
         communicate = edge_tts.Communicate(text, voice, rate=rate)
         await communicate.save(output_path)
 
-        # Get duration of generated audio
-        success, duration_sec = get_audio_duration(output_path)
+        # Get duration of generated audio (off the event loop - may fall back to ffprobe)
+        success, duration_sec = await asyncio.to_thread(get_audio_duration_fast, output_path)
         if not success:
             return False, "Błąd: Nie można odczytać długości wygenerowanego TTS", 0.0
 
@@ -241,7 +246,7 @@ def generate_tts_coqui_for_segment(
         # Use epsilon tolerance for float comparison to avoid precision issues
         if abs(speed - 1.0) > 0.001:  # 0.1% tolerance
             # Measure duration BEFORE speed adjustment (for verification)
-            success_before, duration_before = get_audio_duration(temp_wav)
+            success_before, duration_before = get_audio_duration_fast(temp_wav)
             if not success_before:
                 return False, "Błąd: Nie można odczytać długości temp WAV", 0.0
 
@@ -253,7 +258,7 @@ def generate_tts_coqui_for_segment(
                 output_path
             ]
 
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            result = run_cmd(cmd, timeout=30)
 
             # Clean up temporary WAV
             if Path(temp_wav).exists():
@@ -263,7 +268,7 @@ def generate_tts_coqui_for_segment(
                 return False, f"Błąd konwersji audio: {result.stderr}", 0.0
 
             # Get duration AFTER speed adjustment
-            success, duration_sec = get_audio_duration(output_path)
+            success, duration_sec = get_audio_duration_fast(output_path)
             if not success:
                 return False, "Błąd: Nie można odczytać długości wygenerowanego TTS", 0.0
 
@@ -288,7 +293,7 @@ def generate_tts_coqui_for_segment(
                 output_path
             ]
 
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            result = run_cmd(cmd, timeout=30)
 
             # Clean up temporary WAV
             if Path(temp_wav).exists():
@@ -298,7 +303,7 @@ def generate_tts_coqui_for_segment(
                 return False, f"Błąd konwersji audio: {result.stderr}", 0.0
 
             # Get duration of generated audio
-            success, duration_sec = get_audio_duration(output_path)
+            success, duration_sec = get_audio_duration_fast(output_path)
             if not success:
                 return False, "Błąd: Nie można odczytać długości wygenerowanego TTS", 0.0
 
@@ -309,6 +314,168 @@ def generate_tts_coqui_for_segment(
         if 'temp_wav' in locals() and Path(temp_wav).exists():
             Path(temp_wav).unlink()
         return False, f"Błąd generowania TTS (Coqui): {str(e)}", 0.0
+
+
+SynthesizeFn = Callable[[str, str, str, float], Awaitable[Tuple[bool, str, float]]]
+
+
+# Silence trimming. Edge TTS pads every file with ~0.15 s of leading and
+# 0.5-1.5 s of trailing digital silence (and never returns less than ~1.87 s).
+# Counted as speech, that padding made almost every short line "overflow" its
+# slot, and speeding up cannot shrink silence - on a 100 s test scene the
+# padding (60 s) exceeded the free time, pushing the last 9 lines past the end.
+SILENCE_THRESHOLD = 10 ** (-50 / 20)  # -50 dBFS on a 10 ms envelope
+SILENCE_KEEP_LEAD_S = 0.03   # keep the onset of the first consonant
+SILENCE_KEEP_TAIL_S = 0.08   # keep the release / reverb of the last word
+
+
+def trim_tts_silence(src_path: str, dst_path: str) -> float:
+    """
+    Write `src_path` without its leading/trailing silence to `dst_path` (WAV).
+
+    Returns:
+        Duration of the trimmed file in seconds. A file with no detectable
+        speech is copied unchanged rather than emptied.
+    """
+    import numpy as np
+    import soundfile as sf
+
+    data, sample_rate = sf.read(src_path, dtype="float32", always_2d=True)
+    mono = np.abs(data).max(axis=1)
+    window = max(1, int(sample_rate * 0.01))
+    envelope = np.convolve(mono, np.ones(window, dtype=np.float32) / window, mode="same")
+    voiced = np.flatnonzero(envelope > SILENCE_THRESHOLD)
+
+    if voiced.size:
+        start = max(0, voiced[0] - int(SILENCE_KEEP_LEAD_S * sample_rate))
+        end = min(len(data), voiced[-1] + 1 + int(SILENCE_KEEP_TAIL_S * sample_rate))
+        data = data[start:end]
+
+    sf.write(dst_path, data, sample_rate, subtype="PCM_16")
+    if Path(src_path) != Path(dst_path):
+        Path(src_path).unlink(missing_ok=True)
+    return len(data) / sample_rate
+
+
+def _retry_delay(retry: int) -> float:
+    """Exponential backoff with jitter, so parallel retries do not fire in lockstep."""
+    return 0.5 * (2 ** retry) + random.uniform(0, 0.3)
+
+
+async def _synthesize_segment(
+    idx: int,
+    text: str,
+    tts_file: str,
+    gap_info: dict,
+    extra_speed: bool,
+    engine: str,
+    synthesize: SynthesizeFn
+) -> Optional[float]:
+    """
+    Generate one TTS segment, speeding it up once if it overflows its slot.
+
+    The engine writes `tts_file`; the silence-trimmed result lands next to it
+    as .wav, and every length check uses that trimmed (speech-only) duration.
+
+    Returns:
+        Duration of the final (trimmed) file in seconds, or None when every retry failed.
+    """
+    trimmed_file = str(Path(tts_file).with_suffix(".wav"))
+
+    async def synthesize_trimmed(text, path, rate, speed):
+        success, message, duration = await synthesize(text, path, rate, speed)
+        if success:
+            duration = await asyncio.to_thread(trim_tts_silence, path, trimmed_file)
+        return success, message, duration
+
+    slot_duration_ms = gap_info['slot_duration_ms']
+    extended_slot_ms = gap_info['extended_slot_ms']
+    extended_slot_sec = extended_slot_ms / 1000.0
+    target_duration_sec = extended_slot_sec * TTS_SLOT_FILL_RATIO
+
+    # Segmenty z predykcją (poprzedzające overflow) dostają wyższe przyspieszenie
+    if extra_speed:
+        speed = 1.25  # For Coqui TTS
+        base_rate_percent = 25  # For Edge TTS
+        tqdm.write(f"Segment {idx}: PREDICTION - używam wyższego przyspieszenia (+{base_rate_percent}%)")
+    else:
+        speed = 1
+        base_rate_percent = 0
+    rate = f"+{base_rate_percent}%"
+
+    for retry in range(TTS_MAX_RETRIES):
+        last_attempt = retry == TTS_MAX_RETRIES - 1
+        try:
+            success, message, tts_duration = await synthesize_trimmed(text, tts_file, rate, speed)
+
+            if success and tts_duration > target_duration_sec:
+                # TTS za długi nawet z gap extension - przyspiesz i wygeneruj ponownie
+                gap_info_str = ""
+                if extended_slot_ms > slot_duration_ms:
+                    gap_info_str = f", +{extended_slot_ms - slot_duration_ms}ms gap"
+
+                if engine == "edge":
+                    additional_speedup = (tts_duration / target_duration_sec - 1.0) * 100
+                    new_rate_percent = min(base_rate_percent + int(additional_speedup), 100)
+                    rate = f"+{new_rate_percent}%"
+                    tqdm.write(f"Segment {idx}: TTS za długi ({tts_duration:.2f}s > {target_duration_sec:.2f}s{gap_info_str}), przyspieszam z +{base_rate_percent}% do +{new_rate_percent}%")
+                else:
+                    speed = max(1.0, min(tts_duration / target_duration_sec, 2.0))  # Only speed UP
+                    tqdm.write(f"Segment {idx}: TTS za długi ({tts_duration:.2f}s > {extended_slot_sec:.2f}s{gap_info_str}), przyspieszam do {speed:.2f}x")
+
+                success, message, tts_duration = await synthesize_trimmed(text, tts_file, rate, speed)
+
+                if success and tts_duration > target_duration_sec:
+                    overflow_ms = int((tts_duration - target_duration_sec) * 1000)
+                    text_preview = text[:50] + "..." if len(text) > 50 else text
+                    tqdm.write(
+                        f"WARNING: Segment {idx}: TTS przekracza slot nawet przy max przyspieszeniu!\n"
+                        f"  Tekst: \"{text_preview}\"\n"
+                        f"  Slot: {slot_duration_ms}ms | Rozszerzony: {extended_slot_ms}ms | TTS: {int(tts_duration * 1000)}ms (+{overflow_ms}ms overflow)"
+                    )
+
+            if success:
+                return tts_duration
+            if last_attempt:
+                tqdm.write(f"Ostrzeżenie: Nie udało się wygenerować TTS dla segmentu {idx}: {message}")
+                return None
+
+        except Exception as e:
+            if last_attempt:
+                tqdm.write(f"Ostrzeżenie: Błąd przy generowaniu TTS dla segmentu {idx}: {str(e)}")
+                return None
+
+        await asyncio.sleep(_retry_delay(retry))
+
+    return None
+
+
+async def _synthesize_all(
+    jobs: List[Tuple[int, int, int, str]],
+    output_path: Path,
+    segment_gaps: List[dict],
+    segments_needing_extra_speed: set,
+    engine: str,
+    synthesize: SynthesizeFn,
+    concurrency: int,
+    pbar: tqdm
+) -> List[Optional[float]]:
+    """Run _synthesize_segment for every job, at most `concurrency` at a time, in job order."""
+    semaphore = asyncio.Semaphore(concurrency)
+
+    async def run(job):
+        idx, _, _, text = job
+        async with semaphore:
+            try:
+                return await _synthesize_segment(
+                    idx, text, str(output_path / f"tts_{idx:04d}.mp3"),
+                    segment_gaps[idx], idx in segments_needing_extra_speed,
+                    engine, synthesize
+                )
+            finally:
+                pbar.update(1)
+
+    return await asyncio.gather(*(run(job) for job in jobs))
 
 
 def generate_tts_segments(
@@ -345,8 +512,6 @@ def generate_tts_segments(
         (start_ms, end_ms, strip_speaker_markers(text))
         for start_ms, end_ms, text in segments
     ]
-
-    tts_files = []
 
     # Initialize Coqui TTS instance once if using coqui engine
     coqui_tts_instance = None
@@ -451,139 +616,41 @@ def generate_tts_segments(
         print(f"Pre-pass: {len(segments_needing_extra_speed)} segmentów oznaczonych do dodatkowego przyspieszenia (prediction)")
     # ============ KONIEC PRE-PASS ============
 
+    if engine == "edge":
+        async def synthesize(text, path, rate, speed):
+            return await generate_tts_for_segment(text, path, voice, rate)
+        concurrency = EDGE_TTS_CONCURRENCY
+    elif engine == "coqui":
+        async def synthesize(text, path, rate, speed):
+            # Blocking GPU call; fine with concurrency 1, nothing else to overlap
+            return generate_tts_coqui_for_segment(
+                text, path, coqui_model, coqui_speaker, speaker_wav, speed,
+                coqui_tts_instance, language=target_language
+            )
+        concurrency = 1
+    else:
+        return False, f"Błąd: Nieznany silnik TTS: {engine}", []
+
+    jobs = []
+    for idx, (start_ms, end_ms, text) in enumerate(segments):
+        cleaned_text = "" if text is None else str(text).strip()
+        if cleaned_text:
+            jobs.append((idx, start_ms, end_ms, cleaned_text))
+
     with tqdm(total=len(segments), desc="Generating TTS", unit="seg") as pbar:
-        for idx, (start_ms, end_ms, text) in enumerate(segments):
-            # Skip empty text
-            # Bezpieczne czyszczenie tekstu
-            if text is None:
-                cleaned_text = ""
-            else:
-                cleaned_text = str(text).strip()
+        # Empty segments are skipped without a TTS file
+        pbar.update(len(segments) - len(jobs))
 
-            # Skip empty text (po strip)
-            if not cleaned_text:
-                pbar.update(1)
-                continue
+        durations = asyncio.run(_synthesize_all(
+            jobs, output_path, segment_gaps, segments_needing_extra_speed,
+            engine, synthesize, concurrency, pbar
+        ))
 
-            text = cleaned_text
-
-            # Pobierz obliczone gap'y dla tego segmentu
-            gap_info = segment_gaps[idx]
-            slot_duration_ms = gap_info['slot_duration_ms']
-            extended_slot_ms = gap_info['extended_slot_ms']
-            slot_duration_sec = slot_duration_ms / 1000.0
-            extended_slot_sec = extended_slot_ms / 1000.0
-
-            tts_file = output_path / f"tts_{idx:04d}.mp3"
-
-            # Generate with 1.40x speed by default (proactive overflow prevention)
-            # Segmenty z predykcją (poprzedzające overflow) dostają wyższe przyspieszenie
-            if idx in segments_needing_extra_speed:
-                speed = 1.25  # For Coqui TTS - wyższe przyspieszenie dla predykcji
-                base_rate_percent = 25  # For Edge TTS - wyższe przyspieszenie dla predykcji
-                rate = f"+{base_rate_percent}%"
-                tqdm.write(f"Segment {idx}: PREDICTION - używam wyższego przyspieszenia ({rate})")
-            else:
-                speed = 1  # For Coqui TTS - domyślne przyspieszenie
-                base_rate_percent = 0  # For Edge TTS - domyślne przyspieszenie
-                rate = f"+{base_rate_percent}%"
-            max_retries = 3
-
-            for retry in range(max_retries):
-                try:
-                    # Generate TTS based on engine
-                    if engine == "edge":
-                        success, message, tts_duration = asyncio.run(
-                            generate_tts_for_segment(text, str(tts_file), voice, rate)
-                        )
-                    elif engine == "coqui":
-                        success, message, tts_duration = generate_tts_coqui_for_segment(
-                            text, str(tts_file), coqui_model, coqui_speaker, speaker_wav, speed,
-                            coqui_tts_instance, language=target_language
-                        )
-                    else:
-                        tqdm.write(f"Błąd: Nieznany silnik TTS: {engine}")
-                        pbar.update(1)
-                        break
-
-                    if not success:
-                        if retry < max_retries - 1:
-                            time.sleep(0.5 * (retry + 1))  # Exponential backoff
-                            continue
-                        else:
-                            tqdm.write(f"Ostrzeżenie: Nie udało się wygenerować TTS dla segmentu {idx}: {message}")
-                            pbar.update(1)
-                            break
-
-                    # Check if TTS is too long for the EXTENDED slot (Gap Extension)
-                    # Używamy extended_slot_sec który zawiera wykorzystany gap
-                    target_duration_sec = extended_slot_sec * TTS_SLOT_FILL_RATIO
-
-                    if tts_duration > target_duration_sec:
-                        # TTS za długi nawet z gap extension - przyspiesz
-                        speed_multiplier = tts_duration / target_duration_sec
-                        speed_multiplier = max(1.0, min(speed_multiplier, 2.0))  # Only speed UP (1.0x-2.0x)
-
-                        # Informacja o gap extension jeśli wykorzystany
-                        gap_info_str = ""
-                        if extended_slot_ms > slot_duration_ms:
-                            gap_info_str = f", +{extended_slot_ms - slot_duration_ms}ms gap"
-
-                        if engine == "edge":
-                            # Oblicz dodatkowe przyspieszenie potrzebne i dodaj do bazowego
-                            additional_speedup = (tts_duration / target_duration_sec - 1.0) * 100
-                            new_rate_percent = base_rate_percent + int(additional_speedup)
-                            new_rate_percent = min(new_rate_percent, 100)  # Cap at +100%
-                            rate = f"+{new_rate_percent}%"
-                            tqdm.write(f"Segment {idx}: TTS za długi ({tts_duration:.2f}s > {target_duration_sec:.2f}s{gap_info_str}), przyspieszam z +{base_rate_percent}% do +{new_rate_percent}%")
-                        elif engine == "coqui":
-                            speed = speed_multiplier
-                            tqdm.write(f"Segment {idx}: TTS za długi ({tts_duration:.2f}s > {extended_slot_sec:.2f}s{gap_info_str}), przyspieszam do {speed:.2f}x")
-
-                        # Regenerate with adjusted speed
-                        if engine == "edge":
-                            success, message, tts_duration = asyncio.run(
-                                generate_tts_for_segment(text, str(tts_file), voice, rate)
-                            )
-                        elif engine == "coqui":
-                            tqdm.write(f"  DEBUG: Regeneruję TTS z speed={speed:.3f}")
-                            success, message, tts_duration = generate_tts_coqui_for_segment(
-                                text, str(tts_file), coqui_model, coqui_speaker, speaker_wav, speed,
-                                coqui_tts_instance, language=target_language
-                            )
-                            if success:
-                                tqdm.write(f"  DEBUG: Po regeneracji duration={tts_duration:.3f}s (target={target_duration_sec:.3f}s)")
-
-                        if not success:
-                            if retry < max_retries - 1:
-                                time.sleep(0.5 * (retry + 1))
-                                continue
-                            else:
-                                tqdm.write(f"Ostrzeżenie: Nie udało się wygenerować TTS dla segmentu {idx}: {message}")
-                                pbar.update(1)
-                                break
-
-                        # Sprawdź czy TTS nadal nie mieści się po przyspieszeniu
-                        if tts_duration > target_duration_sec:
-                            overflow_ms = int((tts_duration - target_duration_sec) * 1000)
-                            text_preview = text[:50] + "..." if len(text) > 50 else text
-                            tqdm.write(
-                                f"WARNING: Segment {idx}: TTS przekracza slot nawet przy max przyspieszeniu!\n"
-                                f"  Tekst: \"{text_preview}\"\n"
-                                f"  Slot: {slot_duration_ms}ms | Rozszerzony: {extended_slot_ms}ms | TTS: {int(tts_duration * 1000)}ms (+{overflow_ms}ms overflow)"
-                            )
-
-                    tts_files.append((start_ms, end_ms, str(tts_file), tts_duration))
-                    pbar.update(1)
-                    break
-
-                except Exception as e:
-                    if retry < max_retries - 1:
-                        time.sleep(0.5 * (retry + 1))
-                    else:
-                        tqdm.write(f"Ostrzeżenie: Błąd przy generowaniu TTS dla segmentu {idx}: {str(e)}")
-                        pbar.update(1)
-                        break
+    tts_files = [
+        (start_ms, end_ms, str(output_path / f"tts_{idx:04d}.wav"), duration)
+        for (idx, start_ms, end_ms, _), duration in zip(jobs, durations)
+        if duration is not None
+    ]
 
     if not tts_files:
         return False, "Błąd: Nie wygenerowano żadnych plików TTS", []
@@ -857,15 +924,74 @@ def smart_adjust_timestamps(
     return result
 
 
+TRACK_SAMPLE_RATE = 44100
+TRACK_CHANNELS = 2
+_SILENCE_BLOCK_FRAMES = TRACK_SAMPLE_RATE * 10
+MONO_UPMIX_GAIN = 0.7071067811865476  # 1/sqrt(2), libswresample centre mix level
+
+
+def _load_track_audio(file_path: str, temp_dir: Path, idx: int, temp_files: List[Path]):
+    """
+    Decode one TTS file to float32 (frames, 2) at the track sample rate.
+
+    libsndfile reads Edge/Coqui MP3 and WAV directly; anything it cannot open
+    is converted with ffmpeg first, as the old per-segment pipeline did.
+    """
+    import numpy as np
+    import soundfile as sf
+
+    try:
+        data, sample_rate = sf.read(file_path, dtype="float32", always_2d=True)
+    except Exception:
+        wav_file = temp_dir / f"s_{idx}.wav"
+        run_cmd([
+            'ffmpeg', '-y', '-i', str(file_path),
+            '-ar', str(TRACK_SAMPLE_RATE), '-ac', str(TRACK_CHANNELS),
+            '-c:a', 'pcm_s16le', str(wav_file)
+        ], timeout=30, check=True)
+        temp_files.append(wav_file)
+        data, sample_rate = sf.read(str(wav_file), dtype="float32", always_2d=True)
+
+    if sample_rate != TRACK_SAMPLE_RATE:
+        import librosa
+        data = librosa.resample(
+            data.T, orig_sr=sample_rate, target_sr=TRACK_SAMPLE_RATE
+        ).T.astype(np.float32, copy=False)
+
+    if data.shape[1] == 1:
+        # Same upmix as ffmpeg -ac 2: mono is treated as a centre channel and
+        # spread at -3 dB, so the dub keeps the loudness tts_volume was tuned for
+        data = np.repeat(data * np.float32(MONO_UPMIX_GAIN), TRACK_CHANNELS, axis=1)
+    elif data.shape[1] > TRACK_CHANNELS:
+        data = data[:, :TRACK_CHANNELS]
+
+    return np.clip(data, -1.0, 1.0)
+
+
+def _write_silence(out, duration_sec: float) -> None:
+    import numpy as np
+
+    remaining = int(round(duration_sec * TRACK_SAMPLE_RATE))
+    block = np.zeros((min(remaining, _SILENCE_BLOCK_FRAMES), TRACK_CHANNELS), dtype=np.float32)
+    while remaining > 0:
+        frames = min(remaining, len(block))
+        out.write(block[:frames])
+        remaining -= frames
+
+
 def create_tts_audio_track(
     segment_timings: List[SegmentTiming],
     total_duration_ms: int,
     output_path: str
 ) -> Tuple[bool, str, List[Path]]:
     """
-    Combine TTS segments into a single audio track using concat demuxer file.
-    This avoids command line length limits on Windows.
+    Combine TTS segments into a single 44.1 kHz stereo WAV track.
     Uses Dynamic Timestamp Shifting for proper synchronization.
+
+    Segments are decoded in-process and streamed into one file: silence up to
+    each adjusted start, then the segment - the same timeline the former
+    ffmpeg concat of per-segment silence/WAV files produced, without spawning
+    two ffmpeg processes per segment.
 
     Args:
         segment_timings: List of SegmentTiming with adjusted timestamps
@@ -875,7 +1001,10 @@ def create_tts_audio_track(
     Returns:
         Tuple of (success: bool, message: str, temp_files: List[Path])
     """
+    temp_files_created: List[Path] = []
     try:
+        import soundfile as sf
+
         if not segment_timings:
             return False, "Błąd: Brak plików TTS do połączenia", []
 
@@ -886,97 +1015,24 @@ def create_tts_audio_track(
 
         print(f"Łączenie {len(sorted_segments)} segmentów TTS...")
 
-        # Create list of all audio segments with silence gaps
-        all_segments = []
         current_time_ms = 0
+        with sf.SoundFile(output_path, mode="w", samplerate=TRACK_SAMPLE_RATE,
+                          channels=TRACK_CHANNELS, subtype="PCM_16", format="WAV") as out:
+            for idx, timing in enumerate(sorted_segments):
+                start_ms = timing.adjusted_start_ms
 
-        # Track all created temp files for cleanup
-        temp_files_created: List[Path] = []
+                # If there's a gap before this segment, add silence
+                if start_ms > current_time_ms:
+                    _write_silence(out, (start_ms - current_time_ms) / 1000.0)
 
-        for idx, timing in enumerate(sorted_segments):
-            # Extract data from SegmentTiming (use adjusted timestamps)
-            start_ms = timing.adjusted_start_ms
-            file_path = timing.tts_file
-            actual_duration_sec = timing.tts_duration_sec
+                out.write(_load_track_audio(timing.tts_file, temp_dir, idx, temp_files_created))
 
-            # If there's a gap before this segment, add silence
-            if start_ms > current_time_ms:
-                gap_duration_sec = (start_ms - current_time_ms) / 1000.0
-                silence_file = temp_dir / f"sil_{idx}.wav"
+                # Update current time - use actual TTS duration
+                current_time_ms = start_ms + int(timing.tts_duration_sec * 1000)
 
-                # Generate silence file
-                cmd_silence = [
-                    'ffmpeg', '-y',
-                    '-f', 'lavfi',
-                    '-i', f'anullsrc=channel_layout=stereo:sample_rate=44100',
-                    '-t', str(gap_duration_sec),
-                    '-c:a', 'pcm_s16le',
-                    str(silence_file)
-                ]
-                subprocess.run(cmd_silence, capture_output=True, text=True, timeout=30, check=True)
-                all_segments.append(str(silence_file))
-                temp_files_created.append(silence_file)
-
-            # Convert TTS file to WAV format for concat
-            wav_file = temp_dir / f"s_{idx}.wav"
-            cmd_convert = [
-                'ffmpeg', '-y',
-                '-i', str(file_path),
-                '-ar', '44100',
-                '-ac', '2',
-                '-c:a', 'pcm_s16le',
-                str(wav_file)
-            ]
-            subprocess.run(cmd_convert, capture_output=True, text=True, timeout=30, check=True)
-            all_segments.append(str(wav_file))
-            temp_files_created.append(wav_file)
-
-            # Update current time - use actual TTS duration
-            actual_duration_ms = int(actual_duration_sec * 1000)
-            current_time_ms = start_ms + actual_duration_ms
-
-        # Add final silence to reach total duration
-        if current_time_ms < total_duration_ms:
-            final_gap_sec = (total_duration_ms - current_time_ms) / 1000.0
-            final_silence_file = temp_dir / "sil_f.wav"
-
-            cmd_final_silence = [
-                'ffmpeg', '-y',
-                '-f', 'lavfi',
-                '-i', f'anullsrc=channel_layout=stereo:sample_rate=44100',
-                '-t', str(final_gap_sec),
-                '-c:a', 'pcm_s16le',
-                str(final_silence_file)
-            ]
-            subprocess.run(cmd_final_silence, capture_output=True, text=True, timeout=30, check=True)
-            all_segments.append(str(final_silence_file))
-            temp_files_created.append(final_silence_file)
-
-        # Create concat file list (use absolute paths to avoid path issues)
-        concat_file = temp_dir / "c.txt"
-        with open(concat_file, 'w', encoding='utf-8') as f:
-            for seg_file in all_segments:
-                # Resolve to absolute path and convert backslashes to forward slashes for ffmpeg
-                seg_file_abs = str(Path(seg_file).resolve()).replace('\\', '/')
-                f.write(f"file '{seg_file_abs}'\n")
-        temp_files_created.append(concat_file)
-
-        # Use concat demuxer to combine all files
-        cmd = [
-            'ffmpeg', '-y',
-            '-f', 'concat',
-            '-safe', '0',
-            '-i', str(concat_file),
-            '-c:a', 'pcm_s16le',
-            '-ar', '44100',
-            '-ac', '2',
-            str(output_path)
-        ]
-
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
-
-        if result.returncode != 0:
-            return False, f"Błąd ffmpeg przy łączeniu TTS: {result.stderr}", temp_files_created
+            # Add final silence to reach total duration
+            if current_time_ms < total_duration_ms:
+                _write_silence(out, (total_duration_ms - current_time_ms) / 1000.0)
 
         if not Path(output_path).exists():
             return False, f"Błąd: Plik TTS nie został utworzony: {output_path}", temp_files_created
@@ -984,8 +1040,8 @@ def create_tts_audio_track(
         return True, f"Ścieżka TTS utworzona: {output_path}", temp_files_created
 
     except subprocess.TimeoutExpired:
-        return False, "Błąd: Łączenie TTS przerwane (timeout)", []
+        return False, "Błąd: Łączenie TTS przerwane (timeout)", temp_files_created
     except subprocess.CalledProcessError as e:
-        return False, f"Błąd przy przetwarzaniu segmentów TTS: {e}", []
+        return False, f"Błąd przy przetwarzaniu segmentów TTS: {e}", temp_files_created
     except Exception as e:
-        return False, f"Błąd przy tworzeniu ścieżki TTS: {str(e)}", []
+        return False, f"Błąd przy tworzeniu ścieżki TTS: {str(e)}", temp_files_created
