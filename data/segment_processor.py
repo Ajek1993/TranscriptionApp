@@ -116,58 +116,56 @@ def split_long_segments(
     Returns:
         List of split segments
     """
+    max_duration_ms = max(1, max_duration_ms)
+    max_words = max(1, max_words)
     result = []
 
     for start_ms, end_ms, text in segments:
-        duration_ms = end_ms - start_ms
-        words = text.split()
-
         # If segment is short enough, keep as is
-        if duration_ms <= max_duration_ms and len(words) <= max_words:
+        if end_ms - start_ms <= max_duration_ms and len(text.split()) <= max_words:
             result.append((start_ms, end_ms, text))
             continue
 
-        # Split long segment by sentences or words
-        # Split by sentence-ending punctuation
-        sentences = re.split(r'([.!?]+\s+)', text)
+        # Sentence boundaries first; time is shared out by character count
+        pieces = [p.strip() for p in re.split(r'(?<=[.!?])\s+', text) if p.strip()]
+        time_per_char = (end_ms - start_ms) / max(1, sum(len(p) for p in pieces))
+        current_time = start_ms
 
-        if len(sentences) <= 1:
-            # No sentence breaks, split by words
-            words_per_chunk = max(1, max_words)
-            word_chunks = [words[i:i + words_per_chunk] for i in range(0, len(words), words_per_chunk)]
+        for index, piece in enumerate(pieces):
+            piece_end = end_ms if index == len(pieces) - 1 else min(
+                end_ms, current_time + int(len(piece) * time_per_char))
+            result.extend(_split_by_words(current_time, piece_end, piece, max_duration_ms, max_words))
+            current_time = piece_end
 
-            time_per_word = duration_ms / len(words)
-            current_time = start_ms
+    return result
 
-            for chunk in word_chunks:
-                chunk_text = ' '.join(chunk)
-                chunk_duration = int(len(chunk) * time_per_word)
-                chunk_end = min(current_time + chunk_duration, end_ms)
 
-                result.append((current_time, chunk_end, chunk_text))
-                current_time = chunk_end
-        else:
-            # Split by sentences
-            current_time = start_ms
-            time_per_char = duration_ms / len(text)
+def _split_by_words(start_ms: int, end_ms: int, text: str,
+                    max_duration_ms: int, max_words: int) -> List[Tuple[int, int, str]]:
+    """
+    Split one sentence into equal word chunks until each fits both limits.
 
-            for i in range(0, len(sentences), 2):  # Sentences + punctuation pairs
-                if i >= len(sentences):
-                    break
+    The chunk count honours the duration limit too - before, a single long
+    sentence was only ever split by word count, so the duration setting had
+    no effect on it.
+    """
+    words = text.split()
+    duration_ms = end_ms - start_ms
+    chunks = max(-(-len(words) // max_words), -(-duration_ms // max_duration_ms))
+    chunks = max(1, min(chunks, len(words)))
+    if chunks == 1:
+        return [(start_ms, end_ms, text)]
 
-                sentence = sentences[i]
-                punct = sentences[i + 1] if i + 1 < len(sentences) else ''
-                full_sentence = sentence + punct
-
-                if not full_sentence.strip():
-                    continue
-
-                sentence_duration = int(len(full_sentence) * time_per_char)
-                sentence_end = min(current_time + sentence_duration, end_ms)
-
-                result.append((current_time, sentence_end, full_sentence.strip()))
-                current_time = sentence_end
-
+    words_per_chunk = -(-len(words) // chunks)
+    time_per_word = duration_ms / len(words)
+    result = []
+    current_time = start_ms
+    for i in range(0, len(words), words_per_chunk):
+        chunk = words[i:i + words_per_chunk]
+        chunk_end = end_ms if i + words_per_chunk >= len(words) else min(
+            end_ms, current_time + int(len(chunk) * time_per_word))
+        result.append((current_time, chunk_end, ' '.join(chunk)))
+        current_time = chunk_end
     return result
 
 
@@ -198,9 +196,10 @@ def fill_timestamp_gaps(
             next_start_ms = segments[i + 1][0]
             gap_ms = next_start_ms - end_ms
 
-            # Only fill small gaps
+            # Only fill small gaps; never shrink a segment - a gap shorter
+            # than min_pause_ms would otherwise pull the end before its original
             if 0 < gap_ms <= max_gap_to_fill_ms:
-                new_end_ms = next_start_ms - min_pause_ms
+                new_end_ms = max(end_ms, next_start_ms - min_pause_ms)
                 result.append((start_ms, new_end_ms, text))
             else:
                 # Large gap - preserve it
