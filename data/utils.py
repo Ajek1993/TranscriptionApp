@@ -5,8 +5,31 @@ General utility functions for cleanup and maintenance.
 
 import re
 import shutil
+import subprocess
 import time
 from pathlib import Path
+from typing import List, Optional
+
+
+def run_cmd(cmd: List[str], timeout: Optional[float] = None,
+            check: bool = False) -> subprocess.CompletedProcess:
+    """
+    Run an external tool (ffmpeg, ffprobe, yt-dlp) and capture its output as text.
+
+    Output is decoded as UTF-8 explicitly. With plain text=True Windows falls
+    back to the ANSI codepage (cp1250), and ffmpeg echoing a UTF-8 file name
+    with bytes outside that codepage kills the reader thread - stderr then
+    comes back as None and real ffmpeg errors are lost.
+    """
+    return subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        check=check
+    )
 
 
 # Diarization marks each segment as `[SPEAKER_00] text`. The marker is working

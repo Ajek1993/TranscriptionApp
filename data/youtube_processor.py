@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Tuple
 import yt_dlp
 
+from .utils import run_cmd
 from .command_builders import (
     build_ytdlp_audio_download_cmd,
     build_ytdlp_video_download_cmd,
@@ -22,8 +23,19 @@ from .output_manager import OutputManager
 from .audio_processor import (
     list_audio_streams,
     format_audio_stream,
-    select_audio_stream
+    select_audio_stream,
+    probe_first_stream
 )
+
+
+def _report_audio_format(audio_file: Path) -> None:
+    stream = probe_first_stream(build_ffprobe_audio_info_cmd(audio_file))
+    if stream:
+        OutputManager.detail(
+            f"Format audio: {stream.get('channels', '?')} kanał(y), "
+            f"{stream.get('sample_rate', '?')} Hz"
+        )
+
 
 def get_video_title(url: str) -> str:
     """Pobiera tytuł wideo z YouTube bez pobierania."""
@@ -116,7 +128,7 @@ def download_audio(url: str, output_dir: str = ".", audio_lang: str = None) -> T
             )
 
         cmd = build_ytdlp_audio_download_cmd(url, str(audio_file), audio_lang=audio_lang)
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        result = run_cmd(cmd, timeout=300)
 
         if result.returncode != 0:
             error_msg = result.stderr if result.stderr else "Nieznany błąd yt-dlp"
@@ -131,14 +143,7 @@ def download_audio(url: str, output_dir: str = ".", audio_lang: str = None) -> T
         OutputManager.info(f"Audio pobrane: {audio_file}")
 
         # Verify audio format with ffprobe
-        probe_cmd = build_ffprobe_audio_info_cmd(audio_file)
-        probe_result = subprocess.run(probe_cmd, capture_output=True, text=True, timeout=10)
-
-        if probe_result.returncode == 0:
-            output_info = probe_result.stdout.strip().split('\n')
-            channels = int(output_info[0]) if len(output_info) > 0 else 0
-            sample_rate = int(output_info[1]) if len(output_info) > 1 else 0
-            OutputManager.detail(f"Format audio: {channels} kanał(y), {sample_rate} Hz")
+        _report_audio_format(audio_file)
 
         return True, f"Audio pobrane pomyślnie: {audio_file}", str(audio_file)
 
@@ -188,7 +193,7 @@ def download_video(
         print(f"Pobieranie wideo z YouTube w jakości {quality}p... ({url})")
 
         cmd = build_ytdlp_video_download_cmd(url, str(video_file), quality, audio_lang=audio_lang)
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+        result = run_cmd(cmd, timeout=1800)
 
         if result.returncode != 0:
             error_msg = result.stderr if result.stderr else "Nieznany błąd yt-dlp"
@@ -201,18 +206,10 @@ def download_video(
             return False, f"Błąd: Plik wideo nie został utworzony: {video_file}", ""
 
         # Get video info with ffprobe
-        probe_cmd = build_ffprobe_video_info_cmd(video_file)
-        probe_result = subprocess.run(probe_cmd, capture_output=True, text=True, timeout=10)
-
-        if probe_result.returncode == 0:
-            output_info = probe_result.stdout.strip().split('\n')
-            if len(output_info) >= 3:
-                width = output_info[0]
-                height = output_info[1]
-                codec = output_info[2]
-                print(f"Wideo pobrane: {width}x{height}, codec: {codec}")
-            else:
-                print(f"Wideo pobrane: {video_file}")
+        stream = probe_first_stream(build_ffprobe_video_info_cmd(video_file))
+        if stream.get("width") and stream.get("height"):
+            print(f"Wideo pobrane: {stream['width']}x{stream['height']}, "
+                  f"codec: {stream.get('codec_name', '?')}")
         else:
             print(f"Wideo pobrane: {video_file}")
 
@@ -280,7 +277,7 @@ def extract_audio_from_video(
             high_quality=high_quality,
             audio_stream_index=track_index
         )
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        result = run_cmd(cmd, timeout=600)
 
         if result.returncode != 0:
             error_msg = result.stderr if result.stderr else "Nieznany błąd ffmpeg"
@@ -292,14 +289,7 @@ def extract_audio_from_video(
         print(f"Audio wyekstrahowane: {audio_file}")
 
         # Verify audio format with ffprobe
-        probe_cmd = build_ffprobe_audio_info_cmd(audio_file)
-        probe_result = subprocess.run(probe_cmd, capture_output=True, text=True, timeout=10)
-
-        if probe_result.returncode == 0:
-            output_info = probe_result.stdout.strip().split('\n')
-            channels = int(output_info[0]) if len(output_info) > 0 else 0
-            sample_rate = int(output_info[1]) if len(output_info) > 1 else 0
-            OutputManager.detail(f"Format audio: {channels} kanał(y), {sample_rate} Hz")
+        _report_audio_format(audio_file)
 
         message = f"Audio wyekstrahowane pomyślnie: {audio_file}"
         if len(streams) > 1:

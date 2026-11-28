@@ -40,21 +40,26 @@ def build_ytdlp_api_opts() -> dict:
 
 
 def build_ffprobe_audio_info_cmd(file_path: str) -> list:
-    """Build ffprobe command to get audio info (channels, sample_rate)."""
+    """
+    Build ffprobe command to get audio info (codec, channels, sample_rate) as JSON.
+
+    JSON, not bare values: ffprobe prints fields in its own internal order,
+    not the order given in -show_entries, so positional parsing mixes them up.
+    """
     return [
-        'ffprobe', '-v', 'error', '-show_entries',
-        'stream=channels,sample_rate',
-        '-of', 'default=noprint_wrappers=1:nokey=1:noescapes=1',
+        'ffprobe', '-v', 'error', '-select_streams', 'a:0',
+        '-show_entries', 'stream=codec_name,channels,sample_rate',
+        '-of', 'json',
         str(file_path)
     ]
 
 
 def build_ffprobe_video_info_cmd(file_path: str) -> list:
-    """Build ffprobe command to get video info (width, height, codec)."""
+    """Build ffprobe command to get video info (width, height, codec) as JSON."""
     return [
         'ffprobe', '-v', 'error', '-select_streams', 'v:0',
         '-show_entries', 'stream=width,height,codec_name',
-        '-of', 'default=noprint_wrappers=1:nokey=1',
+        '-of', 'json',
         str(file_path)
     ]
 
@@ -191,12 +196,35 @@ def build_ffmpeg_video_merge_cmd(
     ]
 
 
+# Video encoder settings for burning subtitles. NVENC CQ 29 was picked to match
+# x264 CRF 23: on a 1080p AV1 test clip SSIM 0.9846 vs 0.9840 at a similar file
+# size (CQ 23 gave 2.3x larger files). yuv420p because h264_nvenc cannot take
+# 10-bit (AV1/HDR) frames.
+VIDEO_ENCODER_ARGS = {
+    'libx264': ['-c:v', 'libx264', '-preset', 'medium', '-crf', '23'],
+    'h264_nvenc': ['-c:v', 'h264_nvenc', '-preset', 'p5', '-rc', 'vbr',
+                   '-cq', '29', '-b:v', '0', '-pix_fmt', 'yuv420p'],
+}
+
+
+def build_nvenc_probe_cmd() -> list:
+    """Build a one-frame h264_nvenc test encode (fails without a usable NVIDIA GPU/driver)."""
+    return [
+        'ffmpeg', '-hide_banner', '-loglevel', 'error',
+        '-f', 'lavfi', '-i', 'color=black:s=256x256:d=0.1',
+        '-frames:v', '1', *VIDEO_ENCODER_ARGS['h264_nvenc'],
+        '-f', 'null', '-'
+    ]
+
+
 def build_ffmpeg_subtitle_burn_cmd(
     video_path: str,
     subtitle_path: str,
     output_path: str,
     subtitle_style: str,
-    audio_bitrate: str = '320k'
+    audio_bitrate: str = '320k',
+    video_encoder: str = 'libx264',
+    copy_audio: bool = False
 ) -> list:
     """
     Build ffmpeg command to burn subtitles into video.
@@ -211,6 +239,8 @@ def build_ffmpeg_subtitle_burn_cmd(
         output_path: Path to output video file
         subtitle_style: ASS style string (only applied to SRT files)
         audio_bitrate: Audio bitrate for AAC encoding (default: 320k)
+        video_encoder: Key of VIDEO_ENCODER_ARGS ('libx264' or 'h264_nvenc')
+        copy_audio: Copy the audio stream as-is (source already AAC) instead of re-encoding
 
     Returns:
         List of command arguments for ffmpeg
@@ -233,11 +263,8 @@ def build_ffmpeg_subtitle_burn_cmd(
         'ffmpeg', '-y',
         '-i', str(Path(video_path).resolve()),
         '-vf', subtitles_filter,
-        '-c:v', 'libx264',
-        '-preset', 'medium',
-        '-crf', '23',
-        '-c:a', 'aac',
-        '-b:a', audio_bitrate,
+        *VIDEO_ENCODER_ARGS[video_encoder],
+        *(['-c:a', 'copy'] if copy_audio else ['-c:a', 'aac', '-b:a', audio_bitrate]),
         str(output_path)
     ]
 

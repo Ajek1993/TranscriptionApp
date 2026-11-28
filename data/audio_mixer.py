@@ -10,11 +10,37 @@ This module provides functionality for mixing audio tracks and creating final vi
 All functions use ffmpeg for audio/video processing.
 """
 
+import os
 import subprocess
+from functools import lru_cache
 from pathlib import Path
 from typing import Tuple
 
-from .command_builders import build_ffmpeg_video_merge_cmd, build_ffmpeg_subtitle_burn_cmd
+from .utils import run_cmd
+from .audio_processor import probe_first_stream
+from .command_builders import (
+    build_ffmpeg_video_merge_cmd,
+    build_ffmpeg_subtitle_burn_cmd,
+    build_ffprobe_audio_info_cmd,
+    build_nvenc_probe_cmd
+)
+
+
+@lru_cache(maxsize=1)
+def nvenc_available() -> bool:
+    """
+    True when ffmpeg can encode H.264 on the NVIDIA GPU (checked once per process).
+
+    Listing the encoder is not enough - builds ship h264_nvenc even without a
+    GPU or with a too-old driver - so a one-frame test encode decides.
+    Set TRANSCRIBE_DISABLE_NVENC=1 to force the CPU encoder.
+    """
+    if os.environ.get("TRANSCRIBE_DISABLE_NVENC") == "1":
+        return False
+    try:
+        return run_cmd(build_nvenc_probe_cmd(), timeout=30).returncode == 0
+    except (subprocess.TimeoutExpired, OSError):
+        return False
 
 
 def mix_audio_tracks(
@@ -25,7 +51,7 @@ def mix_audio_tracks(
     tts_volume: float = 1.0
 ) -> Tuple[bool, str]:
     """
-    Mix audio using completely manual approach without amix filter.
+    Mix original and TTS audio in a single ffmpeg pass (no amix, no AGC).
 
     Args:
         original_audio_path: Path to original audio file
@@ -38,44 +64,26 @@ def mix_audio_tracks(
         Tuple of (success: bool, message: str)
     """
     try:
-        temp_dir = Path(output_path).parent
-
-        # Step 1: Apply volume to original (create temp file)
-        temp_original = temp_dir / "temp_original_vol.wav"
-        cmd1 = [
+        # One graph instead of three ffmpeg runs with two temp WAVs. Each input
+        # is brought to 44.1 kHz stereo (mono upmixes at -3 dB, exactly like
+        # -ac 2), scaled, then summed with amerge + pan - pure addition, no AGC.
+        # The original is padded with silence: amerge stops at its shortest
+        # input, and a dub that ran past the end of the original (accumulated
+        # shift) used to lose its last lines. The TTS track is never shorter
+        # than the original, so it now sets the length; muxing into video
+        # still ends with the picture (-shortest).
+        stereo = "aresample=44100,aformat=channel_layouts=stereo"
+        filter_graph = (
+            f"[0:a]{stereo},volume={original_volume},apad[orig];"
+            f"[1:a]{stereo},volume={tts_volume}[tts];"
+            "[orig][tts]amerge=inputs=2[merged];"
+            "[merged]pan=stereo|c0=c0+c2|c1=c1+c3[out]"
+        )
+        cmd = [
             'ffmpeg', '-y',
             '-i', str(original_audio_path),
-            '-af', f'volume={original_volume}',
-            '-ar', '44100',
-            '-ac', '2',
-            '-c:a', 'pcm_s16le',
-            str(temp_original)
-        ]
-        print(f"Skalowanie oryginalnego audio do {original_volume}...")
-        subprocess.run(cmd1, capture_output=True, text=True, timeout=300, check=True)
-
-        # Step 2: Apply volume to TTS (create temp file)
-        temp_tts = temp_dir / "temp_tts_vol.wav"
-        cmd2 = [
-            'ffmpeg', '-y',
             '-i', str(tts_audio_path),
-            '-af', f'volume={tts_volume}',
-            '-ar', '44100',
-            '-ac', '2',
-            '-c:a', 'pcm_s16le',
-            str(temp_tts)
-        ]
-        print(f"Skalowanie TTS audio do {tts_volume}...")
-        subprocess.run(cmd2, capture_output=True, text=True, timeout=300, check=True)
-
-        # Step 3: Mix using amerge + pan (pure mathematical addition, no AGC)
-        cmd3 = [
-            'ffmpeg', '-y',
-            '-i', str(temp_original),
-            '-i', str(temp_tts),
-            '-filter_complex',
-            '[0:a][1:a]amerge=inputs=2[merged];'
-            '[merged]pan=stereo|c0=c0+c2|c1=c1+c3[out]',
+            '-filter_complex', filter_graph,
             '-map', '[out]',
             '-ar', '44100',
             '-ac', '2',
@@ -83,17 +91,8 @@ def mix_audio_tracks(
             str(output_path)
         ]
 
-        print(f"Mixowanie ścieżek audio...")
-        result = subprocess.run(cmd3, capture_output=True, text=True, timeout=1800)
-
-        # Cleanup temp files
-        try:
-            if temp_original.exists():
-                temp_original.unlink()
-            if temp_tts.exists():
-                temp_tts.unlink()
-        except:
-            pass
+        print(f"Mixowanie ścieżek audio (oryginał {original_volume}, TTS {tts_volume})...")
+        result = run_cmd(cmd, timeout=1800)
 
         if result.returncode != 0:
             return False, f"Błąd ffmpeg przy mixowaniu audio: {result.stderr}"
@@ -103,8 +102,6 @@ def mix_audio_tracks(
 
         return True, f"Audio zmixowane: {output_path}"
 
-    except subprocess.CalledProcessError as e:
-        return False, f"Błąd przy przetwarzaniu audio: {e}"
     except subprocess.TimeoutExpired:
         return False, "Błąd: Mixowanie audio przerwane (timeout)"
     except Exception as e:
@@ -136,7 +133,7 @@ def create_dubbed_video(
         print(f"  Wyjście: {output_video_path}")
 
         cmd = build_ffmpeg_video_merge_cmd(original_video_path, mixed_audio_path, output_video_path, audio_bitrate)
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+        result = run_cmd(cmd, timeout=1800)
 
         if result.returncode != 0:
             print(f"FFmpeg error: {result.stderr}")
@@ -191,8 +188,26 @@ def burn_subtitles_to_video(
         print(f"Wideo: {video_path}")
         print(f"Napisy: {subtitle_path}")
 
-        cmd = build_ffmpeg_subtitle_burn_cmd(video_path, subtitle_path, output_path, subtitle_style, audio_bitrate)
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+        # AAC source (YouTube downloads, dubbed videos) is copied untouched -
+        # re-encoding it only costs time and a generation of quality
+        copy_audio = probe_first_stream(build_ffprobe_audio_info_cmd(video_path)).get("codec_name") == "aac"
+        encoder = "h264_nvenc" if nvenc_available() else "libx264"
+        print(f"Enkoder wideo: {encoder}" + (", audio: kopia" if copy_audio else ""))
+
+        cmd = build_ffmpeg_subtitle_burn_cmd(
+            video_path, subtitle_path, output_path, subtitle_style, audio_bitrate,
+            video_encoder=encoder, copy_audio=copy_audio
+        )
+        result = run_cmd(cmd, timeout=3600)
+
+        if result.returncode != 0 and encoder == "h264_nvenc":
+            # e.g. GPU busy with another session or an unsupported input format
+            print("NVENC nie powiódł się - ponawiam z libx264...")
+            cmd = build_ffmpeg_subtitle_burn_cmd(
+                video_path, subtitle_path, output_path, subtitle_style, audio_bitrate,
+                video_encoder="libx264", copy_audio=copy_audio
+            )
+            result = run_cmd(cmd, timeout=3600)
 
         if result.returncode != 0:
             return False, f"Błąd ffmpeg przy wgrywaniu napisów: {result.stderr}"
