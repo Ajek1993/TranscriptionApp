@@ -646,6 +646,10 @@ docker-compose run --rm -e CUDA_VISIBLE_DEVICES="" transcribe "URL"
 
 ### 11. Zaawansowane opcje dubbingu
 
+Wszystkie poniższe opcje zmieniają tylko to, jak lektor dzieli i czyta kwestie.
+Plik SRT i wypalane napisy pozostają bez zmian. Działają też z `--subtitle-file`,
+a w GUI odpowiadają im pola w sekcji „Tryb lektora” i „Zaawansowane ustawienia”.
+
 **Kontrola segmentacji narratora:**
 ```bash
 # Docker
@@ -663,6 +667,10 @@ python transcribe.py "URL" --dub \
 ```
 
 **Tryb lektora (narrator mode):**
+
+Łączy sąsiednie kwestie w jedną wypowiedź, więc lektor czyta płynniej, ale
+pojedyncze kwestie mogą rozjechać się z obrazem o 2-3 s. Tryb domyślny trzyma
+każdą kwestię najbliżej jej oryginalnego czasu.
 ```bash
 # Dla filmów z MAŁĄ ilością tekstu (wywiady, spokojne narracje)
 # Mniejszy merge-gap = więcej segmentów, lepsza synchronizacja
