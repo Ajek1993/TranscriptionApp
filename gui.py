@@ -221,12 +221,6 @@ def create_interface():
                             label="Urządzenie"
                         )
 
-                        timeout = gr.Number(
-                            value=config.DEFAULT_TIMEOUT,
-                            label="Timeout (sekundy)",
-                            precision=0
-                        )
-
                     whisperx_align = gr.Checkbox(
                         label="WhisperX: Word-level alignment (dokładne czasy napisów)",
                         info="Wyłączenie przyspiesza transkrypcję, ale czasy pochodzą "
@@ -311,7 +305,6 @@ def create_interface():
                         source_lang,
                         target_lang,
                         device,
-                        timeout,
                         whisperx_align,
                         whisperx_diarize,
                         use_llm_translate,
@@ -448,40 +441,48 @@ def create_interface():
 
                 narrator_mode = gr.Checkbox(
                     label="Tryb lektora (łącz segmenty)",
+                    info="Lektor czyta sąsiednie kwestie jako jedną wypowiedź - płynniej, "
+                         "ale mniej dokładnie. Napisy pozostają bez zmian.",
                     value=False
                 )
 
                 merge_gap = gr.Number(
                     value=config.DEFAULT_MERGE_GAP,
                     label="Merge gap (ms)",
+                    info="Łącz kwestie, między którymi przerwa jest nie dłuższa niż ta wartość",
                     precision=0,
                     visible=False
                 )
 
                 # 3.5 Zaawansowane ustawienia
                 with gr.Accordion("Zaawansowane ustawienia", open=False):
+                    gr.Markdown("*Dotyczą tylko dubbingu - napisy pozostają bez zmian.*")
                     with gr.Row():
                         max_segment_length = gr.Number(
                             value=config.DEFAULT_MAX_SEGMENT_LENGTH,
                             label="Maks. długość segmentu (s)",
+                            info="Dłuższe kwestie są dzielone na zdania (poza trybem lektora)",
                             precision=0
                         )
 
                         max_words_segment = gr.Number(
                             value=config.DEFAULT_MAX_WORDS,
                             label="Maks. słów w segmencie",
+                            info="Kwestie z większą liczbą słów są dzielone (poza trybem lektora)",
                             precision=0
                         )
 
                     with gr.Row():
                         fill_gaps = gr.Checkbox(
                             label="Wypełnij luki",
+                            info="Lektor może zająć krótką pauzę po kwestii",
                             value=False
                         )
 
                         min_pause = gr.Number(
                             value=config.DEFAULT_MIN_PAUSE,
                             label="Min. pauza (ms)",
+                            info="Ile ciszy zostawić przed następną kwestią przy wypełnianiu luk",
                             precision=0
                         )
 
@@ -489,6 +490,7 @@ def create_interface():
                         max_gap = gr.Number(
                             value=config.DEFAULT_MAX_GAP,
                             label="Maks. luka (ms)",
+                            info="Wypełniaj tylko pauzy nie dłuższe niż ta wartość",
                             precision=0
                         )
 
@@ -681,7 +683,6 @@ def create_interface():
                         source_lang,
                         target_lang,
                         device,
-                        timeout,
                         whisperx_align,
                         whisperx_diarize,
                         # Parametry LLM z zakładki Transkrypcja

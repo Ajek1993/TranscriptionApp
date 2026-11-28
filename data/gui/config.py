@@ -126,7 +126,6 @@ AUDIO_QUALITIES = [
 # Wartosci domyslne
 DEFAULT_VOLUME_TTS = 1.0  # Glosnosc TTS (0.0 - 2.0)
 DEFAULT_VOLUME_ORIGINAL = 0.3  # Glosnosc oryginalu (0.0 - 1.0)
-DEFAULT_TIMEOUT = 1800  # Timeout w sekundach (30 minut)
 DEFAULT_MERGE_GAP = 1000  # Merge gap w ms (tryb lektora)
 DEFAULT_MAX_SEGMENT_LENGTH = 10  # Maksymalna dlugosc segmentu w sekundach
 DEFAULT_MAX_WORDS = 20  # Maksymalna liczba slow w segmencie

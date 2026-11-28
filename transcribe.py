@@ -34,64 +34,36 @@ load_dotenv()
 
 # ===== STANDARDOWE IMPORTY =====
 import re
-import subprocess
 import argparse
-import json
 import tempfile
 import shutil
-import time
 from pathlib import Path
 from typing import Tuple, List
 from tqdm import tqdm
-import threading
 import logging
-from queue import Queue
 
 
 # Import from refactored modules
 from data.output_manager import OutputManager
-from data.command_builders import (
-    build_ffprobe_audio_info_cmd,
-    build_ffprobe_video_info_cmd,
-    build_ffprobe_duration_cmd,
-    build_ffmpeg_audio_extraction_cmd,
-    build_ffmpeg_audio_split_cmd,
-    build_ffmpeg_video_merge_cmd,
-    build_ffmpeg_subtitle_burn_cmd,
-    build_ytdlp_audio_download_cmd,
-    build_ytdlp_video_download_cmd
-)
 from data.validators import (
     validate_youtube_url,
     validate_video_file,
     check_dependencies,
     check_edge_tts_dependency,
     check_coqui_tts_dependency,
-    validate_translate_format,
-    SUPPORTED_VIDEO_EXTENSIONS,
-    SUPPORTED_TARGET_LANGUAGES,
-    TRANSLATOR_AVAILABLE,
-    EDGE_TTS_AVAILABLE,
-    COQUI_TTS_AVAILABLE
+    validate_translate_format
 )
 from data.utils import cleanup_temp_files
-from data.segment_processor import split_long_segments, merge_segments_for_narrator, fill_timestamp_gaps, format_srt_timestamp
+
 from data.srt_writer import write_srt
-from data.device_manager import detect_device, get_gpu_memory_info, WHISPER_MODEL_MEMORY_REQUIREMENTS, clear_cuda_cache
-from data.audio_processor import get_audio_duration, get_audio_duration_ms
+from data.device_manager import clear_cuda_cache
 from data.youtube_processor import download_audio, download_video, extract_audio_from_video, get_video_title
 from data.translation import translate_segments
 from data.transcription_engines import transcribe_chunk
 from data.srt_reader import parse_srt_file, validate_srt_file, detect_language_from_segments
-from data.tts_generator import (
-    generate_tts_segments,
-    create_tts_audio_track,
-    adjust_timestamps_for_overflow,
-    smart_adjust_timestamps,
-    determine_tts_target_language as tts_determine_language,
-    XTTS_SUPPORTED_LANGUAGES as TTS_XTTS_LANGUAGES
-)
-from data.audio_mixer import mix_audio_tracks, create_dubbed_video, burn_subtitles_to_video
+from data.tts_generator import determine_tts_target_language as tts_determine_language
+from data.dubbing_pipeline import run_dubbing_stage, prepare_dub_segments, TTSOptions, DubSegmentOptions
+from data.audio_mixer import create_dubbed_video, burn_subtitles_to_video
 
 
 # ===== LOGGING SETUP =====
@@ -134,10 +106,6 @@ def run_dubbing_pipeline(
     if args.dub and not original_video_path:
         return False, "Błąd: Dubbing wymaga pliku wideo"
 
-    # Create TTS directory in temp
-    tts_dir = Path(temp_dir) / "tts"
-    tts_dir.mkdir(exist_ok=True)
-
     # Determine target language for TTS
     tts_language = tts_determine_language(
         transcription_language=args.language,
@@ -151,71 +119,38 @@ def run_dubbing_pipeline(
     else:
         print()
 
-    # Generate TTS for each segment
-    success, message, tts_files = generate_tts_segments(
-        segments,
-        str(tts_dir),
-        voice=args.tts_voice,
-        engine=args.tts_engine,
-        coqui_model=args.coqui_model,
-        coqui_speaker=args.coqui_speaker,
-        speaker_wav=audio_path,
-        target_language=tts_language
-    )
+    # Regroup lines for the voice-over only (works for --subtitle-file too)
+    dub_segments = prepare_dub_segments(segments, DubSegmentOptions(
+        narrator_mode=args.narrator_mode,
+        merge_gap_ms=args.merge_gap,
+        max_segment_duration_ms=args.max_segment_duration * 1000,
+        max_segment_words=args.max_segment_words,
+        fill_gaps=args.fill_gaps,
+        max_gap_fill_ms=args.max_gap_fill,
+        min_pause_ms=args.min_pause
+    ))
 
-    if not success:
-        return False, message
-
-    print(message)
-
-    # Smart Timestamp Adjustment - oblicz adjusted timestamps z inteligentnymi algorytmami
-    print("Obliczanie inteligentnych przesunięć timestampów (smart mode)...")
-    segment_timings = smart_adjust_timestamps(tts_files, recovery_mode="aggressive")
-
-    # Raportuj przesunięcia
-    total_shift_ms = segment_timings[-1].shift_ms if segment_timings else 0
-    if total_shift_ms > 0:
-        print(f"  Łączne przesunięcie: +{total_shift_ms}ms ({total_shift_ms/1000:.2f}s)")
-        shifted_count = sum(1 for t in segment_timings if t.shift_ms > 0)
-        print(f"  Przesunięte segmenty: {shifted_count}/{len(segment_timings)}")
-    else:
-        print("  Brak przesunięć - wszystkie TTS mieszczą się w slotach")
-
-    # Get total duration of original audio
-    success, total_duration_ms = get_audio_duration_ms(audio_path)
-    if not success:
-        return False, "Błąd: Nie można odczytać długości audio"
-
-    # Rozszerz total duration o przesunięcia
-    adjusted_total_duration_ms = total_duration_ms + total_shift_ms
-
-    # Combine TTS segments into single track (z adjusted timestamps)
-    tts_combined_path = Path(temp_dir) / "tts_combined.wav"
-    success, message = create_tts_audio_track(
-        segment_timings,
-        adjusted_total_duration_ms,
-        str(tts_combined_path)
-    )
-
-    if not success:
-        return False, message
-
-    print(message)
-
-    # Mix original audio with TTS
     mixed_audio_path = Path(temp_dir) / "mixed_audio.wav"
-    success, message = mix_audio_tracks(
+    result = run_dubbing_stage(
+        dub_segments,
         audio_path,
-        str(tts_combined_path),
-        str(mixed_audio_path),
+        tts_dir=str(Path(temp_dir) / "tts"),
+        tts_track_path=str(Path(temp_dir) / "tts_combined.wav"),
+        mixed_audio_path=str(mixed_audio_path),
+        tts=TTSOptions(
+            engine=args.tts_engine,
+            voice=args.tts_voice,
+            coqui_model=args.coqui_model,
+            coqui_speaker=args.coqui_speaker,
+            speaker_wav=audio_path,
+            target_language=tts_language
+        ),
         original_volume=args.original_volume,
         tts_volume=args.tts_volume
     )
-
-    if not success:
-        return False, message
-
-    print(message)
+    # Everything lives in temp_dir, which main() removes afterwards
+    if not result.success:
+        return False, result.message
 
     # Audio-only mode: just save the mixed audio
     if args.dub_audio_only:
@@ -423,7 +358,6 @@ def _transcribe_all_chunks(chunk_paths: List[str], args, force_device: str = 'au
                 language=args.language,
                 engine=args.engine,
                 segment_progress_bar=segment_pbar,
-                timeout_seconds=args.transcription_timeout,
                 # WhisperX parameters
                 whisperx_align=getattr(args, 'whisperx_align', True),
                 whisperx_diarize=getattr(args, 'whisperx_diarize', False),
@@ -434,12 +368,8 @@ def _transcribe_all_chunks(chunk_paths: List[str], args, force_device: str = 'au
                 detect_gender=detect_gender
             )
 
-            # Handle different return formats based on detect_gender
-            if detect_gender:
-                success, message, segments, speaker_info = result
-                all_speaker_info.update(speaker_info)
-            else:
-                success, message, segments = result
+            success, message, segments = result.success, result.message, result.segments
+            all_speaker_info.update(result.speaker_info)
 
             # Close segment progress bar
             segment_pbar.close()
@@ -447,32 +377,8 @@ def _transcribe_all_chunks(chunk_paths: List[str], args, force_device: str = 'au
             if not success:
                 return False, message, [], {}
 
-            # Split long segments for better dubbing sync
-            if args.dub or args.dub_audio_only:
-                original_count = len(segments)
-
-                if args.narrator_mode:
-                    # Tryb lektora - łączenie segmentów
-                    segments = merge_segments_for_narrator(segments, max_gap_to_merge_ms=args.merge_gap)
-                    tqdm.write(f"Tryb lektora: {original_count} → {len(segments)} segmentów (połączono {original_count - len(segments)})")
-                else:
-                    # Tryb precyzyjny - dzielenie dla synchronizacji
-                    segments = split_long_segments(
-                        segments,
-                        max_duration_ms=args.max_segment_duration * 1000,
-                        max_words=args.max_segment_words
-                    )
-                    if len(segments) != original_count:
-                        tqdm.write(f"Podzielono długie segmenty: {original_count} → {len(segments)} segmentów")
-
-                # Fill gaps in timestamps if requested
-                if args.fill_gaps:
-                    segments = fill_timestamp_gaps(
-                        segments,
-                        max_gap_to_fill_ms=args.max_gap_fill,
-                        min_pause_ms=args.min_pause
-                    )
-                    tqdm.write(f"Wypełniono małe luki w timestampach")
+            # Segments stay as transcribed: narrator merging / splitting only
+            # regroups what the TTS reads (run_dubbing_pipeline), never the SRT.
 
             # Adjust timestamps and add to all_segments
             adjusted_segments = [(start_ms + current_offset_ms, end_ms + current_offset_ms, text)
@@ -883,97 +789,6 @@ def handle_test_merge_mode(args) -> int:
         return 1
 
 
-# ===== VALIDATION FUNCTIONS =====
-    """Run model.transcribe() with timeout protection using threading."""
-    import time
-
-    if timeout_seconds <= 0:
-        # No timeout - run directly
-        segments_generator, info = model.transcribe(
-            audio_path, language=language, word_timestamps=True,
-            vad_filter=True, vad_parameters=vad_parameters
-        )
-        segments = []
-        for segment in segments_generator:
-            segments.append((int(segment.start * 1000), int(segment.end * 1000), segment.text.strip()))
-            if segment_progress_bar:
-                segment_progress_bar.set_postfix_str(f"{len(segments)} segments")
-        return True, "", segments, info
-
-    # Run with timeout
-    result_queue = Queue()
-    exception_queue = Queue()
-
-    def transcribe_thread():
-        try:
-            start_time = time.time()
-            last_log = start_time
-
-            segments_generator, info = model.transcribe(
-                audio_path, language=language, word_timestamps=True,
-                vad_filter=True, vad_parameters=vad_parameters
-            )
-
-            segments = []
-            for segment in segments_generator:
-                segments.append((int(segment.start * 1000), int(segment.end * 1000), segment.text.strip()))
-
-                # Log progress every 30 seconds
-                current_time = time.time()
-                elapsed = current_time - start_time
-                if current_time - last_log >= 30:
-                    tqdm.write(f"  Progress: {len(segments)} segments, {elapsed:.0f}s elapsed")
-                    last_log = current_time
-
-                if segment_progress_bar:
-                    segment_progress_bar.set_postfix_str(f"{len(segments)} seg, {elapsed:.0f}s")
-
-            result_queue.put(("success", segments, info))
-        except Exception as e:
-            exception_queue.put(e)
-
-    thread = threading.Thread(target=transcribe_thread, daemon=True)
-    thread.start()
-    thread.join(timeout=timeout_seconds)
-
-    if thread.is_alive():
-        # Timeout occurred
-        error_msg = f"TIMEOUT: Transcription exceeded {timeout_seconds}s ({timeout_seconds/60:.1f} min)."
-        error_msg += "\nSolutions:"
-        error_msg += "\n  1. Use smaller model: --model base"
-        error_msg += f"\n  2. Increase timeout: --transcription-timeout {timeout_seconds * 2}"
-        error_msg += "\n  3. Disable timeout: --transcription-timeout 0"
-        return False, error_msg, [], None
-
-    if not exception_queue.empty():
-        raise exception_queue.get()
-
-    if not result_queue.empty():
-        status, segments, info = result_queue.get()
-        return True, "", segments, info
-
-    return False, "Unknown error during transcription", [], None
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-    
-
-
-
 def main():
     parser = argparse.ArgumentParser(
         description='Transkrypcja z YouTube lub lokalnych plików wideo na SRT'
@@ -1050,8 +865,8 @@ def main():
     whisperx_group.add_argument('--whisperx-max-speakers', type=int, default=None,
                        help='Maksymalna liczba mówców (dla diarization)')
 
-    whisperx_group.add_argument('--hf-token', type=str, default=None,
-                       help='HuggingFace token (wymagany dla diarization)')
+    whisperx_group.add_argument('--hf-token', type=str, default=os.environ.get('HF_TOKEN') or None,
+                       help='HuggingFace token (wymagany dla diarization; domyślnie HF_TOKEN z .env)')
 
     # ===== OPCJE DUBBINGU I NAPISÓW =====
     dubbing_group = parser.add_argument_group('Opcje dubbingu i napisów', 'Konfiguracja TTS i wgrywania napisów do wideo')
@@ -1136,19 +951,19 @@ def main():
                    help='Wypal napisy dwujęzyczne (żółty oryginał + białe tłumaczenie). '
                         'Wymaga: --translate i --burn-subtitles')
     dubbing_group.add_argument('--narrator-mode', action='store_true',
-                   help='Tryb lektora - łączy segmenty dla naturalniejszego czytania. '
-                        'Mniej precyzyjne timestampy ale brak kumulacji opóźnień.')
+                   help='Tryb lektora - łączy kwestie w dłuższe wypowiedzi dla płynniejszego czytania '
+                        '(tylko dubbing, napisy bez zmian). Kosztem dokładności pojedynczych kwestii.')
     dubbing_group.add_argument('--merge-gap', type=int, default=300,
                    help='Maks. przerwa do łączenia segmentów w narrator mode (ms, domyślnie: 300)')
 
     # ===== OPCJE ZAAWANSOWANE =====
     advanced_group = parser.add_argument_group('Opcje zaawansowane', 'Zaawansowana konfiguracja i opcje developerskie')
     advanced_group.add_argument('--max-segment-duration', type=int, default=10,
-                   help='Maksymalna długość segmentu w sekundach (domyślnie: 10)')
+                   help='Dubbing: dziel kwestie dłuższe niż N sekund (poza trybem lektora, domyślnie: 10)')
     advanced_group.add_argument('--max-segment-words', type=int, default=15,
                    help='Maksymalna liczba słów w segmencie (domyślnie: 15)')
     advanced_group.add_argument('--fill-gaps', action='store_true',
-                   help='Wypełnij luki w timestampach dla lepszej synchronizacji dubbingu')
+                   help='Dubbing: rozciągnij slot kwestii na krótką pauzę po niej (napisy bez zmian)')
     advanced_group.add_argument('--min-pause', type=int, default=300,
                    help='Minimalna pauza między segmentami w ms (domyślnie: 300)')
     advanced_group.add_argument('--max-gap-fill', type=int, default=2000,
@@ -1161,8 +976,6 @@ def main():
                        help='Tylko transkrybuj chunki, nie generuj SRT (developerski)')
     advanced_group.add_argument('--test-merge', action='store_true',
                        help='Test generowania SRT z hardcoded danymi (developerski)')
-    advanced_group.add_argument('--transcription-timeout', type=int, default=1800,
-        help='Timeout per chunk in seconds (default: 1800 = 30 min, 0 = no timeout)')
     advanced_group.add_argument('--debug', action='store_true',
         help='Enable debug logging with detailed diagnostics')
     advanced_group.add_argument('--device', type=str, default='auto',
