@@ -4,10 +4,12 @@ Translation Module
 Handles translation of text segments using Google Translator or LLM.
 
 Supports:
-- Google Translator (default) - fast, free, segment-by-segment
+- Google Translator (default) - fast, free, requests packed by size
 - LLM translation - context-aware, gender-aware grammatical inflection
 """
 
+import re
+import time
 from typing import List, Tuple, Dict, Optional
 from tqdm import tqdm
 
@@ -19,6 +21,114 @@ try:
     from deep_translator import GoogleTranslator
 except ImportError:
     pass
+
+
+# deep-translator sends the text in the GET URL; percent-encoded Polish
+# characters take up to 6 bytes each, so packs stay well below the 5000-char cap
+GOOGLE_MAX_REQUEST_CHARS = 1500
+# Google allows ~5 requests/s before answering HTTP 429
+GOOGLE_MIN_REQUEST_INTERVAL_S = 0.25
+_last_google_request = 0.0
+_LEADING_SPEAKER_MARKER = re.compile(r'\s*(\[SPEAKER_\d+\])\s*')
+
+
+def _split_speaker_marker(text: str) -> Tuple[str, str]:
+    """Split `[SPEAKER_00] text` into (marker, text) - the marker is never sent to Google."""
+    match = _LEADING_SPEAKER_MARKER.match(text or "")
+    if not match:
+        return "", (text or "").strip()
+    return match.group(1), text[match.end():].strip()
+
+
+def _google_request(translator, text: str) -> str:
+    """One Google call, spaced out so line-by-line fallbacks do not trip the rate limit."""
+    global _last_google_request
+    wait = GOOGLE_MIN_REQUEST_INTERVAL_S - (time.monotonic() - _last_google_request)
+    if wait > 0:
+        time.sleep(wait)
+    try:
+        return translator.translate(text) or ""
+    finally:
+        _last_google_request = time.monotonic()
+
+
+def _translate_one(translator, text: str) -> str:
+    try:
+        return _google_request(translator, text) or text
+    except Exception as e:
+        # Keep original text on translation error
+        tqdm.write(f"Ostrzeżenie: Nie udało się przetłumaczyć tekstu: {text[:50]}... ({str(e)})")
+        return text
+
+
+def _google_translate_texts(translator, texts: List[str], pbar: tqdm) -> List[str]:
+    """
+    Translate many short lines with as few Google requests as possible.
+
+    Lines are packed newline-joined up to GOOGLE_MAX_REQUEST_CHARS and split
+    back afterwards. A pack that does not come back with the same number of
+    lines (Google merged or split one) is redone line by line, so a line can
+    never shift onto another segment's timestamps.
+    """
+    results = list(texts)
+    pack: List[int] = []
+    pack_chars = 0
+
+    def flush():
+        nonlocal pack, pack_chars
+        if not pack:
+            return
+        if len(pack) == 1:
+            results[pack[0]] = _translate_one(translator, texts[pack[0]])
+        else:
+            joined = "\n".join(texts[i] for i in pack)
+            try:
+                lines = _google_request(translator, joined).split("\n")
+            except Exception:
+                lines = []
+            if len(lines) == len(pack):
+                for i, line in zip(pack, lines):
+                    results[i] = line.strip() or texts[i]
+            else:
+                for i in pack:
+                    results[i] = _translate_one(translator, texts[i])
+        pbar.update(len(pack))
+        pack, pack_chars = [], 0
+
+    for idx, text in enumerate(texts):
+        if not text:
+            pbar.update(1)
+            continue
+        if "\n" in text or len(text) > GOOGLE_MAX_REQUEST_CHARS:
+            # Cannot be newline-packed; send on its own
+            flush()
+            results[idx] = _translate_one(translator, text)
+            pbar.update(1)
+            continue
+        if pack and pack_chars + len(text) + 1 > GOOGLE_MAX_REQUEST_CHARS:
+            flush()
+        pack.append(idx)
+        pack_chars += len(text) + 1
+    flush()
+
+    return results
+
+
+def _google_translate_segments(
+    segments: List[Tuple[int, int, str]],
+    source_lang: str,
+    target_lang: str
+) -> List[Tuple[int, int, str]]:
+    translator = GoogleTranslator(source=source_lang, target=target_lang)
+    split = [_split_speaker_marker(text) for _, _, text in segments]
+
+    with tqdm(total=len(segments), desc="Translating", unit="seg") as pbar:
+        translated = _google_translate_texts(translator, [body for _, body in split], pbar)
+
+    return [
+        (start_ms, end_ms, f"{marker} {text}".strip() if marker else text)
+        for (start_ms, end_ms, _), (marker, _), text in zip(segments, split, translated)
+    ]
 
 
 def translate_segments(
@@ -44,7 +154,7 @@ def translate_segments(
         segments: List of (start_ms, end_ms, text) tuples
         source_lang: Source language code ('pl', 'en', etc.) or 'auto' for auto-detection
         target_lang: Target language code ('pl', 'en', etc.)
-        batch_size: Number of segments to translate in one batch (Google Translator only)
+        batch_size: Unused, kept for API compatibility (Google requests are packed by size)
         use_llm: Use LLM for translation instead of Google Translator
         speaker_info: Speaker gender info from speaker_analyzer (for LLM)
         llm_provider: LLM provider (openai, ollama, anthropic)
@@ -87,41 +197,8 @@ def translate_segments(
         if not TRANSLATOR_AVAILABLE:
             return False, "Błąd: deep-translator nie jest zainstalowany. Zainstaluj: pip install deep-translator", [], ""
 
-        # Użyj bezpośrednio skrótów języków - GoogleTranslator je obsługuje
-        translator = GoogleTranslator(source=source_lang, target=target_lang)
-
-        translated_segments = []
-
         print(f"Tłumaczenie {len(segments)} segmentów ({source_lang} -> {target_lang})...")
-
-        # Process in batches for efficiency
-        with tqdm(total=len(segments), desc="Translating", unit="seg") as pbar:
-            for i in range(0, len(segments), batch_size):
-                batch = segments[i:i + batch_size]
-
-                # Extract texts for batch translation
-                texts = [text for _, _, text in batch]
-
-                # Translate texts
-                try:
-                    translated_texts = []
-                    for text in texts:
-                        try:
-                            translated_text = translator.translate(text)
-                            translated_texts.append(translated_text)
-                        except Exception as e:
-                            # Keep original text on translation error
-                            tqdm.write(f"Ostrzeżenie: Nie udało się przetłumaczyć tekstu: {text[:50]}... ({str(e)})")
-                            translated_texts.append(text)
-                except Exception as e:
-                    return False, f"Błąd podczas tłumaczenia: {str(e)}", [], detected_lang
-
-                # Rebuild segments with translated text
-                for j, (start_ms, end_ms, _) in enumerate(batch):
-                    translated_text = translated_texts[j] if j < len(translated_texts) else batch[j][2]
-                    translated_segments.append((start_ms, end_ms, translated_text))
-
-                pbar.update(len(batch))
+        translated_segments = _google_translate_segments(segments, source_lang, target_lang)
 
         return True, f"Przetłumaczono {len(translated_segments)} segmentów", translated_segments, detected_lang
 
@@ -205,20 +282,8 @@ def _fallback_to_google(
         return False, "Błąd: deep-translator nie jest zainstalowany i LLM niedostępny", [], detected_lang
 
     try:
-        translator = GoogleTranslator(source=source_lang, target=target_lang)
-        translated_segments = []
-
         print(f"Tłumaczenie {len(segments)} segmentów ({source_lang} -> {target_lang})...")
-
-        with tqdm(total=len(segments), desc="Translating", unit="seg") as pbar:
-            for start_ms, end_ms, text in segments:
-                try:
-                    translated_text = translator.translate(text)
-                    translated_segments.append((start_ms, end_ms, translated_text))
-                except Exception as e:
-                    tqdm.write(f"Ostrzeżenie: Nie udało się przetłumaczyć: {text[:50]}... ({e})")
-                    translated_segments.append((start_ms, end_ms, text))
-                pbar.update(1)
+        translated_segments = _google_translate_segments(segments, source_lang, target_lang)
 
         return True, f"Przetłumaczono {len(translated_segments)} segmentów (Google)", translated_segments, detected_lang
 
