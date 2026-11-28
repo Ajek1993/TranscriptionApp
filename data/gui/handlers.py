@@ -15,6 +15,7 @@ from ..transcription_engines import transcribe_chunk
 from ..translation import translate_segments
 from ..srt_writer import write_srt
 from ..device_manager import clear_cuda_cache
+from . import config
 import tempfile
 import shutil
 import os
@@ -22,6 +23,14 @@ import os
 # Absolute path to output files directory
 FILES_DIR = Path(__file__).parent.parent.parent / "files"
 FILES_DIR.mkdir(exist_ok=True)  # Ensure directory exists
+
+
+def _as_int(value, default: int) -> int:
+    """gr.Number delivers floats, or None when the field is cleared."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return int(default)
 
 
 def cleanup_gradio_temp():
@@ -64,7 +73,6 @@ def handle_transcription(
     source_lang: str,
     target_lang: str,
     device: str,
-    timeout: int,
     whisperx_align: bool,
     whisperx_diarize: bool,
     use_llm_translate: bool = False,
@@ -90,7 +98,6 @@ def handle_transcription(
         source_lang: Source language for translation
         target_lang: Target language for translation
         device: Device to use ("auto", "cuda", "cpu")
-        timeout: Timeout in seconds
         whisperx_align: Enable WhisperX alignment
         whisperx_diarize: Enable WhisperX diarization
         use_llm_translate: Use LLM for translation instead of Google Translator
@@ -211,7 +218,6 @@ def handle_transcription(
             language=language if language != "auto" else None,
             engine=engine,
             segment_progress_bar=pbar,
-            timeout_seconds=int(timeout),
             whisperx_align=whisperx_align,
             whisperx_diarize=whisperx_diarize,
             hf_token=os.environ.get("HF_TOKEN", "") or None,
@@ -219,14 +225,10 @@ def handle_transcription(
             detect_gender=should_detect_gender
         )
 
-        # Handle different return formats based on detect_gender
-        if should_detect_gender:
-            success, message, segments, speaker_info = result
-            if speaker_info:
-                status_messages.append(f"Wykryto {len(speaker_info)} mówców z informacją o płci")
-        else:
-            success, message, segments = result
-            speaker_info = {}
+        success, message = result.success, result.message
+        segments, speaker_info = result.segments, result.speaker_info
+        if speaker_info:
+            status_messages.append(f"Wykryto {len(speaker_info)} mówców z informacją o płci")
 
         status_messages.append(message)
 
@@ -342,7 +344,6 @@ def handle_dubbing(
     transcribe_source_lang: str,
     transcribe_target_lang: str,
     transcribe_device: str,
-    transcribe_timeout: int,
     transcribe_whisperx_align: bool,
     transcribe_whisperx_diarize: bool,
     # Parametry LLM z zakładki Transkrypcja
@@ -390,7 +391,6 @@ def handle_dubbing(
         transcribe_source_lang: Source language for translation
         transcribe_target_lang: Target language for translation
         transcribe_device: Device to use for auto-transcription
-        transcribe_timeout: Timeout for auto-transcription
         transcribe_whisperx_align: Enable WhisperX alignment for auto-transcription
         transcribe_whisperx_diarize: Enable WhisperX diarization for auto-transcription
         transcribe_use_llm: Use LLM for translation instead of Google Translator
@@ -408,11 +408,9 @@ def handle_dubbing(
     """
     from ..youtube_processor import download_video
     from ..srt_reader import parse_srt_file
-    from ..tts_generator import generate_tts_segments, create_tts_audio_track, smart_adjust_timestamps
-    from ..audio_mixer import mix_audio_tracks, create_dubbed_video, burn_subtitles_to_video
-    from ..segment_processor import merge_segments_for_narrator
+    from ..dubbing_pipeline import run_dubbing_stage, prepare_dub_segments, TTSOptions, DubSegmentOptions
+    from ..audio_mixer import create_dubbed_video, burn_subtitles_to_video
     from ..ass_writer import write_dual_language_ass
-    from ..audio_processor import get_audio_duration_ms
     from ..srt_corrector import correct_srt_with_llm, write_corrections_log
 
     status_messages = []
@@ -428,6 +426,9 @@ def handle_dubbing(
         video_path = None
         srt_path = None
         segments = None
+        # Only set when this run translated the transcription itself - bilingual
+        # subtitles need the untranslated text, which an uploaded SRT lacks.
+        bilingual_pair = None
 
         if source_type == "YouTube URL":
             # Validate and download from YouTube
@@ -574,7 +575,6 @@ def handle_dubbing(
                 language=transcribe_language if transcribe_language != "auto" else None,
                 engine=transcribe_engine,
                 segment_progress_bar=None,
-                timeout_seconds=int(transcribe_timeout),
                 whisperx_align=transcribe_whisperx_align,
                 whisperx_diarize=transcribe_whisperx_diarize,
                 hf_token=os.environ.get("HF_TOKEN", "") or None,
@@ -582,14 +582,10 @@ def handle_dubbing(
                 detect_gender=should_detect_gender
             )
 
-            # Handle different return formats based on detect_gender
-            if should_detect_gender:
-                success, message, segments, speaker_info = result
-                if speaker_info:
-                    status_messages.append(f"Wykryto {len(speaker_info)} mówców z informacją o płci")
-            else:
-                success, message, segments = result
-                speaker_info = {}
+            success, message = result.success, result.message
+            segments, speaker_info = result.segments, result.speaker_info
+            if speaker_info:
+                status_messages.append(f"Wykryto {len(speaker_info)} mówców z informacją o płci")
 
             status_messages.append(message)
             if not success or not segments:
@@ -605,6 +601,7 @@ def handle_dubbing(
                     if speaker_info:
                         status_messages.append(f"Informacje o mówcach: {len(speaker_info)} osób")
 
+                original_segments = list(segments)
                 success, message, segments, detected_lang = translate_segments(
                     segments=segments,
                     source_lang=transcribe_source_lang,
@@ -620,6 +617,10 @@ def handle_dubbing(
                 if not success:
                     return "\n".join(status_messages), None
 
+                # Captured before narrator mode merges segments: the ASS writer
+                # pairs lines by index, so both lists must keep the same split.
+                bilingual_pair = (original_segments, list(segments))
+
             # Zapis SRT do pliku tymczasowego
             status_messages.append("\n--- Zapis SRT ---")
             temp_srt_path = FILES_DIR / f"auto_{Path(video_path).stem}.srt"
@@ -632,18 +633,22 @@ def handle_dubbing(
 
         status_messages.append(f"Liczba segmentów: {len(segments)}")
 
-        # === 3. Tryb lektora (łączenie segmentów) ===
-        if narrator_mode and enable_tts_dubbing:
-            progress(0.2, desc="Łączenie segmentów (tryb lektora)...")
-            status_messages.append("\n=== Tryb lektora ===")
-            status_messages.append(f"Łączenie segmentów (max gap: {merge_gap}ms)")
-
-            original_count = len(segments)
-            segments = merge_segments_for_narrator(
-                segments,
-                max_gap_to_merge_ms=int(merge_gap)
-            )
-            status_messages.append(f"Połączono: {original_count} -> {len(segments)} segmentów")
+        # === 3. Segmenty dla lektora (napisy zostają bez zmian) ===
+        dub_segments = segments
+        if enable_tts_dubbing:
+            progress(0.2, desc="Przygotowanie segmentów dubbingu...")
+            status_messages.append("\n=== Segmenty dubbingu ===")
+            dub_segments = prepare_dub_segments(segments, DubSegmentOptions(
+                narrator_mode=narrator_mode,
+                merge_gap_ms=_as_int(merge_gap, config.DEFAULT_MERGE_GAP),
+                max_segment_duration_ms=_as_int(max_segment_length, config.DEFAULT_MAX_SEGMENT_LENGTH) * 1000,
+                max_segment_words=_as_int(max_words_segment, config.DEFAULT_MAX_WORDS),
+                fill_gaps=fill_gaps,
+                max_gap_fill_ms=_as_int(max_gap, config.DEFAULT_MAX_GAP),
+                min_pause_ms=_as_int(min_pause, config.DEFAULT_MIN_PAUSE)
+            ), log=status_messages.append)
+            if len(dub_segments) == len(segments) and not fill_gaps:
+                status_messages.append(f"Segmenty bez zmian: {len(dub_segments)}")
 
         # === 4. Ekstrakcja audio z wideo (tylko gdy potrzebne dla TTS/miksowania) ===
         original_audio_path = None
@@ -671,107 +676,42 @@ def handle_dubbing(
         else:
             status_messages.append("\n=== Pominięto ekstrakcję audio (niepotrzebne bez dubbingu) ===")
 
-        # === 5. Generowanie TTS ===
-        tts_audio_path = None
+        # === 5-7. TTS, łączenie ścieżki i miksowanie (wspólne z CLI) ===
+        final_audio_path = original_audio_path
         if enable_tts_dubbing:
-            progress(0.3, desc="Generowanie TTS...")
-            status_messages.append("\n=== Generowanie TTS ===")
+            status_messages.append("\n=== Generowanie TTS i miksowanie ===")
             status_messages.append(f"Silnik: {tts_engine}, Głos: {tts_voice}")
 
-            tts_output_dir = FILES_DIR / "tts_segments"
-            tts_output_dir.mkdir(parents=True, exist_ok=True)
-
-            # Determine coqui parameters
-            coqui_model = tts_voice if tts_engine == "coqui" else None
-            edge_voice = tts_voice if tts_engine == "edge" else None
-
-            success, message, tts_segments = generate_tts_segments(
-                segments=segments,
-                output_dir=str(tts_output_dir),
-                voice=edge_voice or "pl-PL-MarekNeural",
-                engine=tts_engine,
-                coqui_model=coqui_model,
-                target_language="pl"
-            )
-
-            status_messages.append(message)
-
-            if not success:
-                return "\n".join(status_messages), None
-
-            status_messages.append(f"Wygenerowano {len(tts_segments)} plików TTS")
-
-            # === 6. Przygotowanie timestampów i łączenie segmentów TTS ===
-            progress(0.5, desc="Przygotowanie timestampów TTS...")
-            status_messages.append("\n=== Przygotowanie timestampów TTS ===")
-
-            # Convert TTS segments to SegmentTiming objects with smart adjustments
-            segment_timings = smart_adjust_timestamps(tts_segments, recovery_mode="aggressive")
-
-            total_shift_ms = segment_timings[-1].shift_ms if segment_timings else 0
-            if total_shift_ms > 0:
-                status_messages.append(f"Łączne przesunięcie: +{total_shift_ms}ms")
-                shifted_count = sum(1 for t in segment_timings if t.shift_ms > 0)
-                status_messages.append(f"Przesunięte segmenty: {shifted_count}/{len(segment_timings)}")
-            else:
-                status_messages.append("Brak przesunięć - wszystkie TTS mieszczą się w slotach")
-
-            # Get total duration of original audio
-            status_messages.append("\n=== Łączenie audio TTS ===")
-
-            success, total_duration_ms = get_audio_duration_ms(original_audio_path)
-            if not success:
-                return "\n".join(status_messages) + "\nBłąd: Nie można odczytać długości audio", None
-
-            # Extend total duration by shifts
-            adjusted_total_duration_ms = total_duration_ms + total_shift_ms
-
-            # Combine TTS segments into single track
-            tts_combined_path = FILES_DIR / f"tts_combined_{Path(video_path).stem}.wav"
-            success, message, tts_temp_files = create_tts_audio_track(
-                segment_timings,
-                adjusted_total_duration_ms,
-                str(tts_combined_path)
-            )
-            status_messages.append(message)
-
-            if not success:
-                return "\n".join(status_messages), None
-
-            tts_audio_path = str(tts_combined_path)
-            temp_files.append(tts_audio_path)
-
-            # Add TTS temp files and directory to cleanup list
-            if success:
-                temp_files.extend(tts_temp_files)
-                temp_files.append(tts_output_dir)  # Will clean up entire directory
-
-        # === 7. Miksowanie audio (jeśli dubbing włączony) ===
-        final_audio_path = None
-
-        if enable_tts_dubbing and tts_audio_path:
-            progress(0.7, desc="Miksowanie audio...")
-            status_messages.append("\n=== Miksowanie audio ===")
-
-            # Mix audio using the already extracted original audio
-            mixed_audio_path = FILES_DIR / f"mixed_audio_{Path(video_path).stem}.wav"
-            success, message = mix_audio_tracks(
-                original_audio_path=original_audio_path,
-                tts_audio_path=tts_audio_path,
-                output_path=str(mixed_audio_path),
+            stem = Path(video_path).stem
+            mixed_audio_path = FILES_DIR / f"mixed_audio_{stem}.wav"
+            dub = run_dubbing_stage(
+                dub_segments,
+                original_audio_path,
+                tts_dir=str(FILES_DIR / "tts_segments"),
+                tts_track_path=str(FILES_DIR / f"tts_combined_{stem}.wav"),
+                mixed_audio_path=str(mixed_audio_path),
+                tts=TTSOptions(
+                    engine=tts_engine,
+                    voice=tts_voice if tts_engine == "edge" else "pl-PL-MarekNeural",
+                    coqui_model=tts_voice if tts_engine == "coqui" else None,
+                    # GUI has always dubbed in Polish, whatever the translation target
+                    target_language="pl"
+                ),
                 original_volume=original_volume,
-                tts_volume=tts_volume
+                tts_volume=tts_volume,
+                log=status_messages.append,
+                on_step=lambda fraction, desc: progress(fraction, desc=desc)
             )
-            status_messages.append(message)
-
-            if not success:
+            temp_files.extend(dub.temp_paths)
+            if not dub.success:
+                status_messages.append(dub.message)
                 return "\n".join(status_messages), None
 
-            final_audio_path = str(mixed_audio_path)
-            temp_files.append(final_audio_path)
-        else:
-            # No dubbing, just use original audio
-            final_audio_path = original_audio_path
+            final_audio_path = dub.mixed_audio_path
+            # In WAV-only mode the mix is the result handed to Gradio - deleting
+            # it in `finally` would remove the file before Gradio can serve it
+            if dubbing_type != "Tylko audio WAV":
+                temp_files.append(final_audio_path)
 
         # === 8. Tworzenie wyjścia ===
         output_file = None
@@ -790,7 +730,7 @@ def handle_dubbing(
             progress(0.8, desc="Przygotowywanie wideo...")
             status_messages.append("\n=== Przygotowywanie wideo ===")
 
-            if enable_tts_dubbing and tts_audio_path:
+            if enable_tts_dubbing:
                 # TTS dubbing is enabled - create dubbed video with mixed audio
                 status_messages.append("Tworzenie wideo z dubbingiem...")
                 dubbed_video_path = FILES_DIR / f"dubbed_{Path(video_path).stem}.mp4"
@@ -820,19 +760,24 @@ def handle_dubbing(
                 subtitle_to_burn = srt_path
 
                 # If bilingual subtitles requested, create ASS file
-                if bilingual_subtitles and segments:
-                    # For bilingual, we need both original and translated segments
-                    # For now, use the same segments for both (would need translation in full pipeline)
+                if bilingual_subtitles and bilingual_pair:
+                    original_for_ass, translated_for_ass = bilingual_pair
                     ass_path = FILES_DIR / f"{Path(video_path).stem}_bilingual.ass"
                     success_ass, message_ass = write_dual_language_ass(
-                        original_segments=segments,
-                        translated_segments=segments,  # TODO: use actual translation
+                        original_segments=original_for_ass,
+                        translated_segments=translated_for_ass,
                         output_path=str(ass_path)
                     )
                     status_messages.append(message_ass)
 
                     if success_ass:
                         subtitle_to_burn = str(ass_path)
+                        temp_files.append(str(ass_path))
+                elif bilingual_subtitles:
+                    status_messages.append(
+                        "Ostrzeżenie: Napisy dwujęzyczne wymagają automatycznej transkrypcji "
+                        "z włączonym tłumaczeniem - wypalam napisy jednojęzyczne"
+                    )
 
                 # Burn subtitles
                 burned_video_path = FILES_DIR / f"burned_{Path(video_path).stem}.mp4"

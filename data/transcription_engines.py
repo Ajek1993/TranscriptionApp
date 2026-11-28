@@ -13,8 +13,10 @@ Optional speaker_info dict with gender detection:
 {"SPEAKER_00": {"gender": "male", "pitch_mean": 120.5, "confidence": 0.85}}
 """
 
+import gc
 import threading
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Tuple, List, Dict, Optional, Union
 from tqdm import tqdm
@@ -32,6 +34,18 @@ REPETITION_GUARD_ASR_OPTIONS = {
     "repetition_penalty": 1.2,
     "no_repeat_ngram_size": 3
 }
+
+
+def _free_gpu_memory() -> None:
+    """
+    Collect dropped model objects and return their VRAM to the driver.
+
+    gc first: the faster-whisper (CTranslate2) model frees its GPU buffers only
+    when the Python object dies, and torch's empty_cache only releases blocks
+    no live tensor holds.
+    """
+    gc.collect()
+    clear_cuda_cache()
 
 
 def _run_with_progress(transcribe_fn, wav_path: str, segment_progress_bar: tqdm,
@@ -105,7 +119,6 @@ def transcribe_with_whisper(
     model_size: str,
     language: str,
     segment_progress_bar: tqdm,
-    timeout_seconds: int,
     force_device: str = 'auto'
 ) -> Tuple[bool, str, List[Tuple[int, int, str]]]:
     """
@@ -181,8 +194,10 @@ def transcribe_with_whisper(
 
     tqdm.write(f"Wykryty język: {result['language']}")
 
-    # Zwolnij pamięć GPU po transkrypcji
-    clear_cuda_cache()
+    # Zwolnij pamięć GPU po transkrypcji (model must be dropped first,
+    # otherwise empty_cache has nothing to release)
+    del model, do_transcribe
+    _free_gpu_memory()
 
     message = f"Transkrypcja zakończona: {len(segments)} segmentów"
     if repetition_fixes:
@@ -205,7 +220,6 @@ def transcribe_with_whisperx(
     model_size: str,
     language: str,
     segment_progress_bar: tqdm,
-    timeout_seconds: int,
     align: bool = False,
     diarize: bool = False,
     min_speakers: int = None,
@@ -282,6 +296,11 @@ def transcribe_with_whisperx(
         result, audio = result_and_audio
     except Exception as e:
         return False, f"Błąd podczas transkrypcji WhisperX: {str(e)}", []
+    finally:
+        # The ASR model is not needed for alignment or diarization - holding it
+        # alongside them is what pushes large models past 4 GB cards.
+        del model, do_transcribe
+        _free_gpu_memory()
 
     # Wykryj język jeśli nie był podany jawnie
     detected_language = result.get("language", language)
@@ -318,6 +337,9 @@ def transcribe_with_whisperx(
             except Exception as e:
                 align_warning = f"Alignment NIE POWIÓDŁ SIĘ: {e} (czasy będą przybliżone)"
                 tqdm.write(f"Ostrzeżenie: {align_warning}")
+            finally:
+                model_a = metadata = None
+                _free_gpu_memory()
 
     # Speaker diarization (opcjonalnie)
     # Failures here are non-fatal but must stay visible - a silently skipped
@@ -346,6 +368,9 @@ def transcribe_with_whisperx(
             except Exception as e:
                 diarization_warning = f"Diaryzacja NIE POWIODŁA SIĘ: {e}"
                 tqdm.write(f"Ostrzeżenie: {diarization_warning}")
+            finally:
+                diarize_model = None
+                _free_gpu_memory()
 
     # Konwersja segmentów do formatu (start_ms, end_ms, text)
     segments = []
@@ -366,9 +391,6 @@ def transcribe_with_whisperx(
             text = f"[{segment['speaker']}] {text}"
 
         segments.append((start_ms, end_ms, text))
-
-    # Zwolnij pamięć GPU po transkrypcji
-    clear_cuda_cache()
 
     # Wykrywanie płci mówców (opcjonalnie)
     speaker_info = {}
@@ -401,13 +423,27 @@ def transcribe_with_whisperx(
     return True, message, segments
 
 
+@dataclass
+class TranscriptionResult:
+    """Outcome of transcribe_chunk - one shape for every engine and option set."""
+    success: bool
+    message: str
+    segments: List[Tuple[int, int, str]] = field(default_factory=list)
+    # {"SPEAKER_00": {"gender": "male", ...}} - empty unless gender detection ran
+    speaker_info: Dict[str, dict] = field(default_factory=dict)
+
+
+def _to_result(raw: tuple) -> TranscriptionResult:
+    success, message, segments, *rest = raw
+    return TranscriptionResult(success, message, segments, rest[0] if rest else {})
+
+
 def transcribe_chunk(
     wav_path: str,
     model_size: str = "base",
     language: str = "pl",
     engine: str = "whisper",
     segment_progress_bar: tqdm = None,
-    timeout_seconds: int = 1800,
     # WhisperX options
     whisperx_align: bool = False,
     whisperx_diarize: bool = False,
@@ -416,7 +452,7 @@ def transcribe_chunk(
     hf_token: str = None,
     force_device: str = 'auto',
     detect_gender: bool = False
-) -> Union[Tuple[bool, str, List[Tuple[int, int, str]]], Tuple[bool, str, List[Tuple[int, int, str]], Dict[str, dict]]]:
+) -> TranscriptionResult:
     """
     Transkrypcja pliku WAV przy użyciu wybranego silnika.
 
@@ -426,7 +462,6 @@ def transcribe_chunk(
         language: Kod języka (pl, en, etc.)
         engine: Silnik transkrypcji ('whisper', 'whisperx')
         segment_progress_bar: Progress bar dla segmentów
-        timeout_seconds: Timeout dla transkrypcji (0 = bez limitu)
         whisperx_align: Włącz word-level alignment (tylko WhisperX)
         whisperx_diarize: Włącz speaker diarization (tylko WhisperX)
         whisperx_min_speakers: Min liczba mówców (tylko WhisperX)
@@ -436,31 +471,27 @@ def transcribe_chunk(
         detect_gender: Włącz wykrywanie płci mówców (tylko WhisperX z diarization)
 
     Returns:
-        Tuple (success: bool, message: str, segments: List[(start_ms, end_ms, text)])
-        With detect_gender=True: adds speaker_info dict as 4th element
+        TranscriptionResult; speaker_info is empty unless gender detection ran
     """
     try:
         # Sprawdź czy plik istnieje
         wav_file = Path(wav_path)
         if not wav_file.exists():
-            return False, f"Błąd: Plik audio nie istnieje: {wav_path}", []
+            return TranscriptionResult(False, f"Błąd: Plik audio nie istnieje: {wav_path}")
 
         # Wybór silnika transkrypcji
         if engine == "whisper":
-            result = transcribe_with_whisper(
-                wav_path, model_size, language,
-                segment_progress_bar, timeout_seconds,
-                force_device=force_device
-            )
             # Whisper doesn't support diarization, so no gender detection
-            if detect_gender:
-                return result[0], result[1], result[2], {}
-            return result
-
-        elif engine == "whisperx":
-            return transcribe_with_whisperx(
+            return _to_result(transcribe_with_whisper(
                 wav_path, model_size, language,
-                segment_progress_bar, timeout_seconds,
+                segment_progress_bar,
+                force_device=force_device
+            ))
+
+        if engine == "whisperx":
+            return _to_result(transcribe_with_whisperx(
+                wav_path, model_size, language,
+                segment_progress_bar,
                 align=whisperx_align,
                 diarize=whisperx_diarize,
                 min_speakers=whisperx_min_speakers,
@@ -468,18 +499,11 @@ def transcribe_chunk(
                 hf_token=hf_token,
                 force_device=force_device,
                 detect_gender=detect_gender
-            )
+            ))
 
-        else:
-            if detect_gender:
-                return False, f"Błąd: Nieobsługiwany silnik transkrypcji: {engine}", [], {}
-            return False, f"Błąd: Nieobsługiwany silnik transkrypcji: {engine}", []
+        return TranscriptionResult(False, f"Błąd: Nieobsługiwany silnik transkrypcji: {engine}")
 
     except ImportError as e:
-        if detect_gender:
-            return False, f"Błąd: Brak wymaganej biblioteki: {str(e)}", [], {}
-        return False, f"Błąd: Brak wymaganej biblioteki: {str(e)}", []
+        return TranscriptionResult(False, f"Błąd: Brak wymaganej biblioteki: {str(e)}")
     except Exception as e:
-        if detect_gender:
-            return False, f"Błąd podczas transkrypcji: {str(e)}", [], {}
-        return False, f"Błąd podczas transkrypcji: {str(e)}", []
+        return TranscriptionResult(False, f"Błąd podczas transkrypcji: {str(e)}")
