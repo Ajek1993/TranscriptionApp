@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Tuple, List, Dict, Optional
 from tqdm import tqdm
 
+from .utils import run_cmd
 from .command_builders import (
     build_ffprobe_duration_cmd,
     build_ffmpeg_audio_split_cmd,
@@ -39,7 +40,7 @@ def list_audio_streams(file_path: str) -> List[Dict]:
     """
     try:
         cmd = build_ffprobe_audio_streams_cmd(file_path)
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        result = run_cmd(cmd, timeout=30)
 
         if result.returncode != 0 or not result.stdout.strip():
             return []
@@ -150,6 +151,18 @@ def select_audio_stream(
     return chosen["track"], reason
 
 
+def probe_first_stream(probe_cmd: list) -> dict:
+    """Run an ffprobe `-of json` command and return its first stream (empty dict on failure)."""
+    try:
+        result = run_cmd(probe_cmd, timeout=10)
+        if result.returncode != 0:
+            return {}
+        streams = json.loads(result.stdout or "{}").get("streams") or []
+        return streams[0] if streams else {}
+    except (subprocess.TimeoutExpired, json.JSONDecodeError, OSError):
+        return {}
+
+
 def get_audio_duration(wav_path: str) -> Tuple[bool, float]:
     """
     Get the duration of an audio file in seconds using ffprobe.
@@ -162,7 +175,7 @@ def get_audio_duration(wav_path: str) -> Tuple[bool, float]:
     """
     try:
         probe_cmd = build_ffprobe_duration_cmd(wav_path)
-        result = subprocess.run(probe_cmd, capture_output=True, text=True, timeout=10)
+        result = run_cmd(probe_cmd, timeout=10)
 
         if result.returncode != 0:
             return False, 0.0
@@ -178,6 +191,23 @@ def get_audio_duration(wav_path: str) -> Tuple[bool, float]:
     except Exception as e:
         print(f"Błąd przy odczytaniu długości audio: {str(e)}")
         return False, 0.0
+
+
+def get_audio_duration_fast(audio_path: str) -> Tuple[bool, float]:
+    """
+    Duration of a short audio file (TTS segment) without spawning ffprobe.
+
+    Reads the header through libsndfile (WAV, MP3 from libsndfile 1.1+);
+    falls back to ffprobe for anything it cannot open.
+    """
+    try:
+        import soundfile
+        duration = soundfile.info(str(audio_path)).duration
+        if duration > 0:
+            return True, float(duration)
+    except Exception:
+        pass
+    return get_audio_duration(audio_path)
 
 
 def get_audio_duration_ms(audio_path: str) -> Tuple[bool, int]:
@@ -246,7 +276,7 @@ def split_audio(wav_path: str, chunk_duration_sec: int = 1800, output_dir: str =
 
             # Use ffmpeg to extract chunk
             cmd = build_ffmpeg_audio_split_cmd(wav_path, chunk_file, start_time, chunk_duration_sec)
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            result = run_cmd(cmd, timeout=120)
 
             if result.returncode != 0:
                 return False, f"Błąd ffmpeg przy tworzeniu chunk {chunk_num}: {result.stderr}", []
