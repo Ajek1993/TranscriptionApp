@@ -477,7 +477,7 @@ Pobiera informacje o pamięci GPU.
 **Metoda:**
 - Używa PyTorch do sprawdzenia CUDA memory
 
-### transcribe_with_whisper(wav_path, model_size, language, segment_progress_bar, timeout_seconds) → Tuple[bool, str, List[Tuple[int, int, str]]]
+### transcribe_with_whisper(wav_path, model_size, language, segment_progress_bar, force_device='auto') → Tuple[bool, str, List[Tuple[int, int, str]]]
 
 Transkrybuje audio przy użyciu OpenAI Whisper.
 
@@ -486,7 +486,6 @@ Transkrybuje audio przy użyciu OpenAI Whisper.
 - `model_size` - Rozmiar modelu Whisper (tiny/base/small/medium/large)
 - `language` - Język transkrypcji (pl, en, etc.)
 - `segment_progress_bar` - Progress bar dla segmentów
-- `timeout_seconds` - Timeout w sekundach (0 = brak timeoutu)
 
 **Zwraca:**
 - Tuple (success, error_msg, segments)
@@ -494,44 +493,16 @@ Transkrybuje audio przy użyciu OpenAI Whisper.
 **Funkcjonalność:**
 - Automatyczne wykrywanie GPU/CUDA
 - Fallback na CPU jeśli GPU niedostępne
-- Timeout handling
 - Progress tracking
 - Optymalizuje dla GPU z float16
+- Zwalnia model z VRAM zaraz po transkrypcji
 
 **Zalety:**
 - Szybki (GPU-accelerated)
 - Dobra jakość
 - Wbudowany fallback na CPU
 
-### transcribe_with_faster_whisper(wav_path, model_size, language, segment_progress_bar, timeout_seconds) → Tuple[bool, str, List[Tuple[int, int, str]]]
-
-Transkrybuje audio przy użyciu Faster-Whisper (CPU-only).
-
-**Parametry:**
-- `wav_path` - Ścieżka do pliku WAV
-- `model_size` - Rozmiar modelu (tiny/base/small/medium/large)
-- `language` - Język transkrypcji (pl, en, etc.)
-- `segment_progress_bar` - Progress bar dla segmentów
-- `timeout_seconds` - Timeout w sekundach (0 = brak timeoutu)
-
-**Zwraca:**
-- Tuple (success, error_msg, segments)
-
-**Funkcjonalność:**
-- Wymuszony CPU (bez CUDA)
-- Timeout handling
-- Progress tracking
-- Optymalizuje dla CPU z int8
-
-**Zalety:**
-- Działa bez GPU
-- Mniejsze zużycie pamięci
-
-**Wady:**
-- Wolniejszy niż Whisper
-- Wymaga więcej czasu obliczeniowego
-
-### transcribe_with_whisperx(wav_path, model_size, language, segment_progress_bar, timeout_seconds, align=False, diarize=False, min_speakers=None, max_speakers=None, hf_token=None) → Tuple[bool, str, List[Tuple[int, int, str]]]
+### transcribe_with_whisperx(wav_path, model_size, language, segment_progress_bar, align=False, diarize=False, min_speakers=None, max_speakers=None, hf_token=None) → Tuple[bool, str, List[Tuple[int, int, str]]]
 
 Transkrybuje audio przy użyciu WhisperX (zaawansowany).
 
@@ -540,7 +511,6 @@ Transkrybuje audio przy użyciu WhisperX (zaawansowany).
 - `model_size` - Rozmiar modelu (tiny/base/small/medium/large)
 - `language` - Język transkrypcji (pl, en, etc.)
 - `segment_progress_bar` - Progress bar dla segmentów
-- `timeout_seconds` - Timeout w sekundach (0 = brak timeoutu)
 - `align` - Włączaj word-level alignment (domyślnie False)
 - `diarize` - Włączaj speaker diarization (domyślnie False)
 - `min_speakers` - Minimalna liczba mówców (opcjonalnie)
@@ -554,7 +524,7 @@ Transkrybuje audio przy użyciu WhisperX (zaawansowany).
 - Automatyczne wykrywanie GPU/CUDA
 - Word-level alignment (dokładne timestampy)
 - Speaker diarization (rozpoznawanie mówców)
-- Timeout handling
+- Model ASR, alignmentu i diaryzacji zwalniany z VRAM po każdym etapie
 - Progress tracking
 - Fallback na CPU jeśli GPU niedostępne
 
@@ -573,7 +543,7 @@ Transkrybuje audio przy użyciu WhisperX (zaawansowany).
 - Wolniejszy niż Whisper
 - Diarization wymaga HuggingFace token
 
-### transcribe_chunk(wav_path, model_size, language, engine, segment_progress_bar, timeout_seconds, whisperx_align=False, whisperx_diarize=False, whisperx_min_speakers=None, whisperx_max_speakers=None, hf_token=None) → Tuple[bool, str, List[Tuple[int, int, str]]]
+### transcribe_chunk(wav_path, model_size, language, engine, segment_progress_bar, whisperx_align=False, whisperx_diarize=False, whisperx_min_speakers=None, whisperx_max_speakers=None, hf_token=None, force_device='auto', detect_gender=False) → TranscriptionResult
 
 Transkrybuje pojedynczy fragment audio (dispatcher do silników).
 
@@ -581,9 +551,8 @@ Transkrybuje pojedynczy fragment audio (dispatcher do silników).
 - `wav_path` - Ścieżka do pliku WAV
 - `model_size` - Rozmiar modelu (tiny/base/small/medium/large)
 - `language` - Język transkrypcji (pl, en, etc.)
-- `engine` - Silnik transkrypcji (whisper, faster-whisper, whisperx)
+- `engine` - Silnik transkrypcji (whisper, whisperx)
 - `segment_progress_bar` - Progress bar dla segmentów
-- `timeout_seconds` - Timeout w sekundach (0 = brak timeoutu)
 - `whisperx_align` - Włącz word-level alignment (tylko WhisperX)
 - `whisperx_diarize` - Włącz speaker diarization (tylko WhisperX)
 - `whisperx_min_speakers` - Minimalna liczba mówców (opcjonalnie)
@@ -591,15 +560,14 @@ Transkrybuje pojedynczy fragment audio (dispatcher do silników).
 - `hf_token` - HuggingFace token (opcjonalnie)
 
 **Zwraca:**
-- Tuple (success, error_msg, segments)
+- `TranscriptionResult` (dataclass): `success`, `message`, `segments`, `speaker_info` (pusty dict, jeśli wykrywanie płci nie działało)
 
 **Funkcjonalność (Dispatcher):**
 - Wybiera odpowiedni silnik transkrypcji na podstawie `engine`
 - Kieruje parametry do engine-specific funkcji
 - `whisper` → transcribe_with_whisper()
-- `faster-whisper` → transcribe_with_faster_whisper()
 - `whisperx` → transcribe_with_whisperx()
-- Wspólne dla wszystkich silników: timeout handling, progress tracking
+- Wspólne dla wszystkich silników: progress tracking, jeden typ wyniku
 
 **Silniki dostępne:**
 - `whisper` (domyślny): GPU-accelerated, szybki, dobra jakość
@@ -771,22 +739,22 @@ Generuje TTS dla wszystkich segmentów z progress barem.
 - Asynchroniczne przetwarzanie
 - Raportowanie błędów z kontekstem
 
-### create_tts_audio_track(tts_files, total_duration_ms, output_path) → Tuple[bool, str]
+### create_tts_audio_track(segment_timings, total_duration_ms, output_path) → Tuple[bool, str, List[Path]]
 
 Łączy segmenty TTS w jedną ścieżkę audio z synchronizacją czasową.
 
 **Parametry:**
-- `tts_files` - Lista (start_ms, end_ms, tts_file_path, duration_ms)
+- `segment_timings` - Lista `SegmentTiming` z `smart_adjust_timestamps()`
 - `total_duration_ms` - Całkowita długość ścieżki
 - `output_path` - Ścieżka pliku wyjściowego
 
 **Zwraca:**
-- Tuple (success, error_msg)
+- Tuple (success, error_msg, temp_files) - temp_files zwykle puste
 
 **Strategia:**
-- Używa ffmpeg concat filter
-- Dla każdego segmentu: cisza → TTS → cisza
-- Precyzyjna synchronizacja timestampów
+- Dekoduje segmenty w procesie (soundfile, resampling librosa) i zapisuje strumieniowo jeden WAV - bez procesów ffmpeg na segment
+- Dla każdego segmentu: cisza do `adjusted_start_ms` → TTS
+- Mono rozkładane na stereo z -3 dB (jak `ffmpeg -ac 2`)
 - Wypełnia końcową ciszę do total_duration
 
 **Format wyjściowy:**
@@ -809,7 +777,7 @@ Mixuje oryginalną ścieżkę audio z TTS.
 **Funkcjonalność:**
 - Ścisza oryginał (domyślnie do 20%)
 - Nakłada TTS w pełnej głośności
-- Używa ffmpeg volume filter
+- Jeden przebieg ffmpeg: volume + amerge + pan (czyste sumowanie, bez AGC)
 
 **Format wyjściowy:**
 - WAV, stereo, 44.1kHz

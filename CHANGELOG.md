@@ -5,6 +5,35 @@ Wszystkie ważne zmiany w projekcie będą dokumentowane w tym pliku.
 ## [Nieopublikowane]
 
 ### Naprawiono
+- **`UnicodeDecodeError` w konsoli przy plikach z polskimi znakami w nazwie** (np. „PRZETESTOWAŁEM ...")
+  - Wyjście ffmpeg/ffprobe/yt-dlp było dekodowane stroną kodową Windows (cp1250), w której bajt `0x81` z „Ł" w UTF-8 nie istnieje; wątek czytający padał, a komunikaty błędów ffmpeg przepadały
+  - Wszystkie wywołania idą teraz przez `run_cmd()` z jawnym UTF-8
+- **Lektor rozjeżdżający się z obrazem i ucinane końcówki dubbingu** - Edge TTS dokleja do każdego pliku ~0,15 s ciszy na początku i 0,5-1,5 s na końcu (plik nigdy nie jest krótszy niż ~1,87 s)
+  - Cisza była liczona jak mowa, więc prawie każda krótka kwestia „nie mieściła się", przyspieszanie nic nie dawało, a opóźnienie narastało; na 100-sekundowej scenie testowej doszło do +19,6 s i 9 ostatnich kwestii w ogóle nie było słychać
+  - Cisza jest teraz przycinana po każdej generacji (`trim_tts_silence()`), a dopasowanie w slot liczy samą mowę: na tej samej scenie maks. opóźnienie +0,5 s, żadna kwestia nie wypada
+  - Miks nie kończy się już razem z oryginałem, więc w trybie samego audio dubbing dłuższy niż oryginał nie jest ucinany
+- **Edge TTS zwracający HTTP 403** - starsze wersje biblioteki są odrzucane przez serwer; wymagane `edge-tts>=7.3.1`
+- **Dubbing w CLI kończący się `ValueError: too many values to unpack`** - CLI rozpakowywało 2 z 3 wartości zwracanych przez łączenie ścieżki TTS
+- **Napisy dwujęzyczne w GUI pokazujące dwa razy ten sam tekst** - zamiast oryginału trafiało tam tłumaczenie; przy wgranym SRT (bez oryginału) wypalane są napisy jednojęzyczne z ostrzeżeniem
+- **Tryb „Tylko audio WAV" w GUI** - gotowy plik był usuwany przy sprzątaniu, zanim Gradio zdążyło go udostępnić
+- **Zamienione pola w opisie pobranego wideo/audio** („av1x1920, codec: 1080") - ffprobe zwraca pola we własnej kolejności; odczyt po nazwie (JSON)
+- **CLI pomijające diaryzację mimo `HF_TOKEN` w `.env`** - token jest teraz domyślną wartością `--hf-token`
+- **Opcje segmentacji dubbingu**
+  - W CLI tryb lektora i dzielenie kwestii zmieniały też plik SRT i wypalane napisy; teraz działają tylko na dubbing i działają także z `--subtitle-file`
+  - Pola „Maks. długość segmentu", „Maks. słów", „Wypełnij luki", „Min. pauza", „Maks. luka" w GUI nie miały żadnego efektu - są podpięte
+  - Limit długości segmentu nie dzielił kwestii złożonych z jednego zdania; wypełnianie luk mogło skracać segment, gdy przerwa była krótsza niż minimalna pauza
+
+### Zmieniono
+- **Wydajność dubbingu** - Edge TTS generuje 4 segmenty równolegle, a ścieżka TTS jest składana w pamięci zamiast ok. 2 procesów ffmpeg na segment (40 segmentów: 6,0 s → 0,14 s); miks audio w jednym przebiegu ffmpeg zamiast trzech
+- **Wypalanie napisów na GPU** (`h264_nvenc`, CQ 29 dobrane do jakości x264 CRF 23) z automatycznym powrotem do libx264; audio AAC jest kopiowane zamiast kodowania od nowa (40 s 1080p: 36 s → 13 s)
+- **Mniejsze zużycie VRAM w WhisperX** - modele transkrypcji, alignmentu i diaryzacji są zwalniane po każdym etapie (z diaryzacją: szczyt 3869 → 3037 MiB)
+- **Tłumaczenie Google paczkami** - kilka kwestii w jednym zapytaniu (z bezpiecznym powrotem do pojedynczych, gdy liczba linii się nie zgadza) i odstęp między zapytaniami, żeby nie trafiać na limit Google
+- **Wspólny etap dubbingu dla CLI i GUI** (`data/dubbing_pipeline.py`) - TTS, rozmieszczenie, łączenie ścieżki i miks w jednym miejscu
+- **Wynik transkrypcji** - `transcribe_chunk()` zwraca zawsze `TranscriptionResult` niezależnie od opcji
+
+### Usunięto
+- Opcja timeoutu transkrypcji (`--transcription-timeout`, pole w GUI) - nigdy nie działała, a wątku na GPU nie da się bezpiecznie przerwać
+- Martwy kod po faster-whisper i nieużywane importy w `transcribe.py`
 - **Halucynowana stopka redakcyjna na początku napisów** (np. "Редактор субтитров Н. Новиков" / "Edytor napisów N. Nowikow") - znany artefakt Whispera: model trenowany na materiałach z taką stopką w napisach potrafi ją "wymyślić" zamiast realnej treści, gdy audio jest ciche lub niejednoznaczne (cisza/muzyka na starcie nagrania)
   - Standardowe progi anty-halucynacyjne faster-whisper (`no_speech_threshold` itp.) nie mają efektu w trybie batched, którego używa WhisperX - jedynym skutecznym podejściem jest filtrowanie tekstu
   - Nowa funkcja `strip_known_hallucinations()` w `data/segment_processor.py` rozpoznaje strukturalny wzorzec tej stopki (redaktor/korektor napisów + dowolne nazwisko) po rosyjsku, polsku i angielsku i usuwa cały segment, zamiast dopuszczać go do tłumaczenia i zapisu
