@@ -4,6 +4,13 @@ Wszystkie ważne zmiany w projekcie będą dokumentowane w tym pliku.
 
 ## [Nieopublikowane]
 
+### Dodano
+- **Automatyczna aktualizacja yt-dlp** (`data/ytdlp_updater.py`) - YouTube regularnie psuje starsze wersje, a venv/obraz Dockera sam się nie aktualizuje
+  - Przed pobieraniem z YouTube raz na dobę sprawdzana jest najnowsza wersja na PyPI i w razie potrzeby wykonywane `pip install -U "yt-dlp[default]"`
+  - Po nieudanym pobraniu (poza filmami prywatnymi/niedostępnymi) aktualizacja jest sprawdzana od razu, a pobieranie ponawiane z nową wersją
+  - Brak sieci lub błąd pip daje tylko ostrzeżenie; wyłączenie przez `YTDLP_AUTO_UPDATE=0`
+- **Dependabot** (`.github/dependabot.yml`) - cotygodniowy PR podbijający minimalną wersję yt-dlp w plikach requirements
+
 ### Naprawiono
 - **`UnicodeDecodeError` w konsoli przy plikach z polskimi znakami w nazwie** (np. „PRZETESTOWAŁEM ...")
   - Wyjście ffmpeg/ffprobe/yt-dlp było dekodowane stroną kodową Windows (cp1250), w której bajt `0x81` z „Ł" w UTF-8 nie istnieje; wątek czytający padał, a komunikaty błędów ffmpeg przepadały

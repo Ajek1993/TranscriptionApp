@@ -20,6 +20,7 @@ from .command_builders import (
     build_ffmpeg_audio_extraction_cmd
 )
 from .output_manager import OutputManager
+from .ytdlp_updater import ensure_ytdlp_updated, force_ytdlp_update
 from .audio_processor import (
     list_audio_streams,
     format_audio_stream,
@@ -35,6 +36,28 @@ def _report_audio_format(audio_file: Path) -> None:
             f"Format audio: {stream.get('channels', '?')} kanał(y), "
             f"{stream.get('sample_rate', '?')} Hz"
         )
+
+
+def _is_unavailable_error(error_msg: str) -> bool:
+    """The video itself can't be fetched - a newer yt-dlp won't help."""
+    lowered = error_msg.lower()
+    return "private" in lowered or "not available" in lowered
+
+
+def _run_ytdlp_with_update_retry(cmd: list, timeout: int):
+    """
+    Run a yt-dlp download; on failure upgrade yt-dlp and retry once.
+
+    Most yt-dlp failures on public videos come from YouTube changes that a
+    newer release already handles.
+    """
+    result = run_cmd(cmd, timeout=timeout)
+    if result.returncode != 0 and not _is_unavailable_error(result.stderr or ""):
+        OutputManager.warning("Pobieranie nie powiodło się - sprawdzam aktualizację yt-dlp...")
+        if force_ytdlp_update():
+            OutputManager.info("Ponawiam pobieranie z nową wersją yt-dlp...")
+            result = run_cmd(cmd, timeout=timeout)
+    return result
 
 
 def get_video_title(url: str) -> str:
@@ -102,6 +125,8 @@ def download_audio(url: str, output_dir: str = ".", audio_lang: str = None) -> T
     output_path = Path(output_dir)
     output_path.mkdir(parents=True, exist_ok=True)
 
+    ensure_ytdlp_updated()
+
     # Extract video ID for naming
     # video_id_match = re.search(r'(?:youtube\.com\/watch\?v=|youtu\.be\/)([a-zA-Z0-9_-]+)', url)
     # if not video_id_match:
@@ -128,11 +153,11 @@ def download_audio(url: str, output_dir: str = ".", audio_lang: str = None) -> T
             )
 
         cmd = build_ytdlp_audio_download_cmd(url, str(audio_file), audio_lang=audio_lang)
-        result = run_cmd(cmd, timeout=300)
+        result = _run_ytdlp_with_update_retry(cmd, timeout=300)
 
         if result.returncode != 0:
             error_msg = result.stderr if result.stderr else "Nieznany błąd yt-dlp"
-            if "private" in error_msg.lower() or "not available" in error_msg.lower():
+            if _is_unavailable_error(error_msg):
                 return False, "Błąd: Nie można pobrać filmu. Film może być prywatny, usunięty lub niedostępny w Twoim regionie.", ""
             else:
                 return False, f"Błąd yt-dlp: {error_msg}", ""
@@ -174,6 +199,8 @@ def download_video(
     output_path = Path(output_dir)
     output_path.mkdir(parents=True, exist_ok=True)
 
+    ensure_ytdlp_updated()
+
     # Extract video ID for naming
     # video_id_match = re.search(r'(?:youtube\.com\/watch\?v=|youtu\.be\/)([a-zA-Z0-9_-]+)', url)
     # if not video_id_match:
@@ -193,11 +220,11 @@ def download_video(
         print(f"Pobieranie wideo z YouTube w jakości {quality}p... ({url})")
 
         cmd = build_ytdlp_video_download_cmd(url, str(video_file), quality, audio_lang=audio_lang)
-        result = run_cmd(cmd, timeout=1800)
+        result = _run_ytdlp_with_update_retry(cmd, timeout=1800)
 
         if result.returncode != 0:
             error_msg = result.stderr if result.stderr else "Nieznany błąd yt-dlp"
-            if "private" in error_msg.lower() or "not available" in error_msg.lower():
+            if _is_unavailable_error(error_msg):
                 return False, "Błąd: Nie można pobrać filmu. Film może być prywatny, usunięty lub niedostępny w Twoim regionie.", ""
             else:
                 return False, f"Błąd yt-dlp: {error_msg}", ""

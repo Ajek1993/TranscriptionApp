@@ -20,6 +20,7 @@ Kod aplikacji został zorganizowany w modularną architekturę:
 - **command_builders.py** - Budowanie komend FFmpeg i yt-dlp (audio/video extraction, splitting, merging, SRT/ASS support)
 - **validators.py** - Walidacja URL/plików, sprawdzanie zależności (ffmpeg, yt-dlp, TTS engines)
 - **youtube_processor.py** - Pobieranie audio/wideo z YouTube, ekstrakcja audio z plików wideo
+- **ytdlp_updater.py** - Automatyczna aktualizacja yt-dlp (raz na dobę + po nieudanym pobraniu)
 - **audio_processor.py** - Operacje na plikach audio (duration, splitting chunks)
 - **device_manager.py** - Detekcja dostępności GPU/CPU, pamięć GPU
 - **transcription_engines.py** - Implementacja 2 silników transkrypcji (Whisper, WhisperX)
@@ -170,6 +171,18 @@ Dla GPU:
 ```bash
 pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu118
 ```
+
+### Automatyczna aktualizacja yt-dlp
+
+YouTube regularnie psuje starsze wersje yt-dlp, dlatego aplikacja dba o jego aktualność:
+
+- **Przed pobieraniem** - raz na dobę sprawdza PyPI i w razie potrzeby wykonuje `pip install -U "yt-dlp[default]"`
+- **Po nieudanym pobraniu** - od razu sprawdza aktualizację i ponawia pobieranie z nową wersją (nie dotyczy filmów prywatnych/niedostępnych)
+- Brak internetu lub błąd pip nie blokuje pracy - pojawia się tylko ostrzeżenie
+- Wyłączenie: zmienna środowiskowa `YTDLP_AUTO_UPDATE=0` (np. w `.env`)
+- W Dockerze aktualizacja działa w uruchomionym kontenerze; trwale zmienia ją dopiero `docker-compose build`
+
+Po stronie repozytorium Dependabot (`.github/dependabot.yml`) co tydzień otwiera PR podbijający minimalną wersję yt-dlp w plikach requirements.
 
 ## Interfejs GUI (Gradio)
 
