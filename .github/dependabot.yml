@@ -1,0 +1,15 @@
+version: 2
+updates:
+  # Keep yt-dlp current - YouTube changes regularly break older releases.
+  # Other dependencies stay pinned on purpose (torch, transformers for WhisperX).
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    versioning-strategy: increase
+    allow:
+      - dependency-name: "yt-dlp"
+    commit-message:
+      prefix: "build(deps)"
+    labels:
+      - "dependencies"
